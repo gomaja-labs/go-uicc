@@ -1,0 +1,250 @@
+package fcp
+
+import (
+	"bytes"
+	"errors"
+	"testing"
+
+	"github.com/gomaja-labs/go-uicc/bertlv"
+	"github.com/gomaja-labs/go-uicc/fs"
+	"github.com/gomaja-labs/go-uicc/internal/testutil"
+)
+
+var vectors = []string{
+	"6217 82024121 83022FE2 8A0105 8B032F0601 8002000A 880110",
+	"6219 82054221002003 83022F00 8A0105 8C030300FF 80020060 8800",
+	"6219 82054621002003 83026F40 8A0105 AB058001039000 80020060",
+	"621D 82027821 8407A0000000871002 8A0105 8B032F0601 C606900100830101",
+}
+
+func TestFCP(t *testing.T) {
+	for i, s := range vectors {
+		b := testutil.Hex(s)
+		tpl, err := Parse(b)
+		if err != nil {
+			t.Errorf("%d: %v", i, err)
+			continue
+		}
+		clear(b)
+		testutil.Wire(t, tpl, testutil.Hex(s))
+		if !tpl.Shareable || tpl.Lifecycle != Activated || tpl.DataCoding != 0x21 {
+			t.Error(tpl)
+		}
+		size, err := tpl.ContentSize()
+		switch i {
+		case 0:
+			if size != 10 || err != nil || tpl.Structure != Transparent || tpl.FID != fs.EFICCID || tpl.EffectiveSFI() != 2 {
+				t.Error(tpl)
+			}
+			ref, err := tpl.ARR()
+			if err != nil || ref.FID != fs.EFARR || ref.Record != 1 {
+				t.Error(ref, err)
+			}
+		case 1, 2:
+			if size != 32 || err != nil || tpl.RecordCount != 3 || tpl.FileSize != 96 || tpl.Structure != []Structure{LinearFixed, Cyclic}[i-1] {
+				t.Error(tpl)
+			}
+			if i == 1 && (!tpl.NoSFI || tpl.EffectiveSFI() != 0) {
+				t.Error(tpl)
+			}
+			p, err := fs.PadFor([]byte{1}, tpl, 0xff)
+			if err != nil || len(p) != 32 || p[31] != 255 {
+				t.Error(p, err)
+			}
+		case 3:
+			if err == nil || tpl.Structure != DF || len(tpl.DFName) != 7 {
+				t.Error(tpl)
+			}
+		}
+	}
+}
+
+func TestPadForMissingLayout(t *testing.T) {
+	for _, file := range []fs.Layout{nil, (*Template)(nil), &Template{FileDescriptor: FileDescriptor{Structure: DF}}} {
+		if got, err := fs.PadFor([]byte{1}, file, 0xff); got != nil || !errors.Is(err, fs.ErrSize) {
+			t.Errorf("layout %v gave %X, %v", file, got, err)
+		}
+	}
+}
+
+func TestReferenceAndExtensions(t *testing.T) {
+	v := Template{FileDescriptor: FileDescriptor{Structure: Transparent}, FID: fs.EFIMSI, FileSize: 65536, Lifecycle: Activated,
+		SecurityAttributes: bertlv.TLV{Tag: 0x8B, Value: []byte{0x6f, 6, 1, 2, 3, 4}},
+		Extra:              []bertlv.TLV{{Tag: 0x9F20, Value: []byte{0}}, {Tag: 0x9F20, Value: []byte{1}}}}
+	b, err := v.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := Parse(b)
+	if err != nil || x.FileSize != 65536 || x.EffectiveSFI() != 7 || len(x.Extra) != 2 {
+		t.Fatal(x, err)
+	}
+	r, err := x.ARR()
+	if err != nil || r.Environments[1] != 2 || r.Environments[3] != 4 {
+		t.Fatal(r, err)
+	}
+	if _, err := fs.PadFor(make([]byte, 65537), x, 0); !errors.Is(err, fs.ErrSize) {
+		t.Error(err)
+	}
+}
+
+func TestInvalidFCP(t *testing.T) {
+	for _, s := range []string{"", "6100", "6200", "620482024121", "620482024521", "620482024221", "620782054221000001", "6207820542210001FF"} {
+		if _, err := Parse(testutil.Hex(s)); err == nil {
+			t.Error(s)
+		}
+	}
+	good := testutil.Hex(vectors[0])
+	for _, tc := range [][2]string{{"880110", "880111"}, {"880110", "8801F8"}, {"83022FE2", "8302FFFF"}, {"8B032F0601", "8B032F0600"}, {"8B032F0601", "8C03010000"}, {"8A0105", "8A0102"}, {"8002000A", "8302000A"}, {"82024121", "8202C121"}} {
+		b := bytes.Replace(good, testutil.Hex(tc[0]), testutil.Hex(tc[1]), 1)
+		if _, err := Parse(b); err == nil {
+			t.Error(tc)
+		}
+	}
+	tpl, err := Parse(testutil.Hex(vectors[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl.FileSize--
+	if _, err = tpl.MarshalBinary(); err == nil {
+		t.Error("wrong geometry")
+	}
+}
+
+func FuzzFCP(f *testing.F) {
+	for _, s := range vectors {
+		f.Add(testutil.Hex(s))
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		t1, err := Parse(b)
+		if err != nil {
+			return
+		}
+		raw, err := t1.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t2, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.Wire(t, t2, raw)
+	})
+}
+
+func FuzzDescriptor(f *testing.F) {
+	f.Add(testutil.Hex("4121"))
+	f.Add(testutil.Hex("4621001002"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if d, err := ParseDescriptor(b); err == nil {
+			testutil.Wire(t, d, b)
+		}
+	})
+}
+
+func TestPINStatus(t *testing.T) {
+	template, err := Parse(testutil.Hex(vectors[3]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wire := range []string{"", "9000", "900180", "9001808300", "900180830111", "900180950108", "900180950108950100830101", "90018083020102", "9001FF830101830102830103830104830105830106830107830108830109"} {
+		template.PINStatus = testutil.Hex(wire)
+		if err := template.Validate(); err == nil {
+			t.Errorf("accepted C6 %s", wire)
+		}
+	}
+	template.PINStatus = testutil.Hex("9001A0 830101 950108 830111 950100 830181")
+	pins, err := template.PINs()
+	if err != nil || len(pins) != 3 || !pins[0].Enabled || pins[0].Reference != 1 || pins[1].Enabled || !pins[2].Enabled || pins[0].Usage != nil || pins[1].Usage == nil || *pins[1].Usage != 8 || pins[2].Usage == nil || *pins[2].Usage != 0 {
+		t.Fatal(pins, err)
+	}
+	if err := template.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	clear(template.PINStatus)
+	if *pins[1].Usage != 8 {
+		t.Fatal("qualifier aliases template")
+	}
+}
+
+func FuzzPINStatus(f *testing.F) {
+	f.Add(testutil.Hex("900180830101"))
+	f.Add(testutil.Hex("900180950100830111"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		v := Template{PINStatus: b}
+		pins, err := v.PINs()
+		if err == nil && (len(pins) == 0 || len(pins) > len(b)/3) {
+			t.Fatal(len(pins))
+		}
+	})
+}
+
+func TestLifecycleAndReference(t *testing.T) {
+	for i := range 256 {
+		s := Lifecycle(i)
+		if s.Active() != (i == 5 || i == 7) || s.Valid() != (i != 2 && (i < 8 || i > 11)) {
+			t.Fatal(i)
+		}
+	}
+	for _, raw := range []string{"", "2F06", "2F06FF", "FFFF01", "2F060100", "2F0601020103", "2F06010203"} {
+		v := Template{SecurityAttributes: bertlv.TLV{Tag: 0x8B, Value: testutil.Hex(raw)}}
+		if _, err := v.ARR(); err == nil {
+			t.Error(raw)
+		}
+	}
+}
+
+func FuzzARRReference(f *testing.F) {
+	f.Add(testutil.Hex("2F0601"))
+	f.Add(testutil.Hex("6F0601020304"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		template := Template{SecurityAttributes: bertlv.TLV{Tag: 0x8B, Value: b}}
+		v, err := template.ARR()
+		if err == nil && (!v.FID.Valid() || v.Record == 0 && len(v.Environments) == 0) {
+			t.Fatal(v)
+		}
+	})
+}
+
+func TestRecordLengthBoundaries(t *testing.T) {
+	for _, x := range []struct {
+		structure Structure
+		n         int
+		ok        bool
+	}{{LinearFixed, 255, true}, {LinearFixed, 256, false}, {Cyclic, 254, true}, {Cyclic, 255, false}} {
+		d := FileDescriptor{Structure: x.structure, RecordLength: x.n, RecordCount: 254, DataCoding: 0x21}
+		wire, err := d.MarshalBinary()
+		if (err == nil) != x.ok {
+			t.Error(x, err)
+		}
+		if err == nil {
+			if _, err = ParseDescriptor(wire); err != nil {
+				t.Error(x, err)
+			}
+		}
+	}
+}
+
+func TestConditionLimits(t *testing.T) {
+	am := bertlv.TLV{Tag: 0x80, Value: []byte{1}}
+	always := bertlv.TLV{Tag: 0x90}
+	v := always
+	for range 31 {
+		v = bertlv.TLV{Tag: 0xa0, Children: []bertlv.TLV{v, always}}
+	}
+	if err := ValidateRules([]bertlv.TLV{am, v}); err != nil {
+		t.Fatal(err)
+	}
+	deep := bertlv.TLV{Tag: 0xaf, Children: []bertlv.TLV{v, always}}
+	cycle := bertlv.TLV{Tag: 0xa0, Children: make([]bertlv.TLV, 2)}
+	cycle.Children[0], cycle.Children[1] = always, cycle
+	shared := always
+	for range 17 {
+		shared = bertlv.TLV{Tag: 0xaf, Children: []bertlv.TLV{shared, shared}}
+	}
+	for _, o := range []bertlv.TLV{deep, cycle, shared} {
+		if err := ValidateRules([]bertlv.TLV{am, o}); !errors.Is(err, ErrSecurity) {
+			t.Error("accepted object beyond budget")
+		}
+	}
+}

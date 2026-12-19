@@ -1,0 +1,89 @@
+package usim
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/gomaja-labs/go-uicc/ef"
+	"github.com/gomaja-labs/go-uicc/fs"
+	"github.com/gomaja-labs/go-uicc/internal/eftest"
+	"github.com/gomaja-labs/go-uicc/internal/testutil"
+)
+
+const (
+	pnn    = "430685E8329BFD0645039800418003804E2DFFFF"
+	opl    = "02F8D10000FFFE02FF"
+	msisdn = "4142FFFF 04912143F5 FFFFFFFFFFFFFF FFFF"
+	smsp   = "4142FFFF E0 05912143F5FFFFFFFFFFFFFF 03918967FFFFFFFFFFFFFFFF 0000AA"
+)
+
+func TestNetworkNames(t *testing.T) {
+	v := eftest.Check(t, ParsePNN, fs.EFPNN, pnn, "43028141")
+	if v.Full.Text != "hello" || v.Full.UCS2 || v.Short == nil || !v.Short.AddCountry || !v.Short.UCS2 || v.Short.Text != "A" || v.Additional == nil || v.Additional.Text != "中" {
+		t.Fatal(v)
+	}
+	o := eftest.Check(t, ParseOPL, fs.EFOPL, opl, "02F8510001000201")
+	if o.Network.String() != "208-1D" || !o.Matches(PLMN{"208", "15"}, 100) || o.Matches(PLMN{"208", "25"}, 100) || o.Matches(PLMN{"208", "15"}, 65535) || o.PNNRecord != 2 {
+		t.Error(o)
+	}
+	eftest.Reject(t, ParsePNN, "", "4302", "450180", "430190430190", "43020101", "4301A0", "43029000", "43038100", "430180FF00")
+	eftest.Reject(t, ParseOPL, "", "02F8D10001000002", "02F8A10000FFFE02", "02F8010000FFFEFF", "02F8010000FFFE0101")
+}
+
+func TestPhoneRecords(t *testing.T) {
+	m := eftest.Check(t, ParseMSISDN, fs.EFMSISDN, msisdn, strings.Repeat("FF", 14))
+	if m.Alpha.Text != "AB" || m.Number == nil || m.Number.TONNPI != 0x91 || m.Number.Value != "12345" || m.Extension != 255 {
+		t.Fatal(m)
+	}
+	s := eftest.Check(t, ParseSMSP, fs.EFSMSP, smsp, strings.Repeat("FF", 28))
+	if s.Alpha.Text != "AB" || s.Destination == nil || s.Destination.Value != "12345" || s.ServiceCentre == nil || s.ServiceCentre.Value != "9876" || s.PID == nil || *s.PID != 0 || s.Validity == nil || *s.Validity != 0xaa {
+		t.Fatal(s)
+	}
+	b, err := s.MarshalSize(40)
+	if err != nil || !ef.AllFF(b[2:12]) || !bytes.Equal(b[12:], testutil.Hex(smsp)[4:]) {
+		t.Fatal(b, err)
+	}
+	s.Destination = &Address{TONNPI: 0xd0, Value: "hello"}
+	b, err = s.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := ParseSMSP(b)
+	if err != nil || a.Destination.Value != "hello" || b[5] != 9 {
+		t.Fatal(a, err)
+	}
+	eftest.Reject(t, ParseMSISDN, "", "0C91"+strings.Repeat("FF", 12), "0391AF01"+strings.Repeat("FF", 10))
+	eftest.Reject(t, ParseSMSP, "", "FF01"+strings.Repeat("FF", 26), "FEFF"+strings.Repeat("FF", 26), "E0"+strings.Repeat("00", 27))
+}
+
+func FuzzPNN(f *testing.F)    { eftest.Fuzz(f, ParsePNN, pnn, "43028141") }
+func FuzzOPL(f *testing.F)    { eftest.Fuzz(f, ParseOPL, opl) }
+func FuzzMSISDN(f *testing.F) { eftest.Fuzz(f, ParseMSISDN, msisdn, strings.Repeat("FF", 14)) }
+func FuzzSMSP(f *testing.F)   { eftest.Fuzz(f, ParseSMSP, smsp, strings.Repeat("FF", 28)) }
+
+func TestDiallingSymbols(t *testing.T) {
+	b := testutil.Hex("0391BADC" + strings.Repeat("FF", 10))
+	v, err := ParseMSISDN(b)
+	if err != nil || v.Number == nil || v.Number.Value != "*#ab" {
+		t.Fatal(v, err)
+	}
+	testutil.Wire(t, v, b)
+	b[3] = 0xFE
+	if _, err = ParseMSISDN(b); err == nil {
+		t.Fatal("reserved E accepted")
+	}
+	v.Number.Value = "123c"
+	if _, err = v.MarshalBinary(); err == nil {
+		t.Fatal("reserved E encoded")
+	}
+	sms := SMSP{Destination: &Address{TONNPI: 0x91, Value: "*#abc"}}
+	wire, err := sms.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := ParseSMSP(wire)
+	if err != nil || x.Destination == nil || x.Destination.Value != "*#abc" {
+		t.Fatal(x, err)
+	}
+}
