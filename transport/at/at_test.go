@@ -73,8 +73,8 @@ func TestCRSM(t *testing.T) {
 		wire, reply, want string
 	}{
 		{Restricted{INS: apdu.INSReadBinary, File: fs.EFICCID, P3: 10}, "AT+CRSM=176,12258,0,0,10", "+CRSM: 144,0,\"ABCD\"", "ABCD9000"},
-		{Restricted{INS: apdu.INSReadRecord, File: fs.EFDIR, P1: 1, P2: 4, P3: 32, Path: fs.Path{fs.MF, fs.DFTelecom}}, "AT+CRSM=178,12032,1,4,32,\"\",\"7F10\"", "+CRSM: 106, 131", "6A83"},
-		{Restricted{INS: apdu.INSUpdateBinary, File: fs.EFHPPLMN, P3: 1, Data: []byte{0xfa}, Path: fs.Path{fs.ADF}}, "AT+CRSM=214,28465,0,0,1,\"FA\",\"7FFF\"", "+CRSM: 144,0", "9000"},
+		{Restricted{INS: apdu.INSReadRecord, File: fs.EFDIR, P1: 1, P2: 4, P3: 32, Path: fs.Path{fs.MF, fs.DFTelecom}}, "AT+CRSM=178,12032,1,4,32,\"\",\"3F007F10\"", "+CRSM: 106, 131", "6A83"},
+		{Restricted{INS: apdu.INSUpdateBinary, File: fs.EFHPPLMN, P3: 1, Data: []byte{0xfa}, Path: fs.Path{fs.ADF}}, "AT+CRSM=214,28465,0,0,1,\"FA\",\"3F007FFF\"", "+CRSM: 144,0", "9000"},
 		{Restricted{INS: apdu.INSUpdateRecord, File: fs.EFDIR, P1: 1, P2: 4, P3: 2, Data: []byte{1, 2}}, "AT+CRSM=220,12032,1,4,2,\"0102\"", "+CRSM: 105,130", "6982"},
 		{Restricted{INS: apdu.INSStatus}, "AT+CRSM=242", "+CRSM:144,0,\"\"", "9000"},
 		{Restricted{INS: apdu.INSGetResponse, File: fs.EFICCID}, "AT+CRSM=192,12258", "+CRSM:144,0,abcd", "ABCD9000"},

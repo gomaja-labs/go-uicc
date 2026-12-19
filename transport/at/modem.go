@@ -229,14 +229,23 @@ func (r Restricted) command() (string, error) {
 	}
 	s += fmt.Sprintf(",%d,%d,%d", r.P1, r.P2, r.P3)
 	path := r.Path
-	if len(path) > 0 && path[0] == fs.MF {
-		path = path[1:]
+	if len(path) > 0 {
+		for _, id := range path[1:] {
+			if id == fs.MF {
+				return "", ErrCommand
+			}
+		}
+		if path[0] != fs.MF {
+			prefixed := make(fs.Path, 0, len(path)+1)
+			prefixed = append(prefixed, fs.MF)
+			path = append(prefixed, path...)
+		}
 	}
 	if len(r.Data) > 0 || len(path) > 0 {
 		s += fmt.Sprintf(",\"%X\"", r.Data)
 	}
 	if len(path) > 0 {
-		if len(path) > 127 || path[0] == fs.MF {
+		if len(path) > 127 {
 			return "", ErrCommand
 		}
 		b, err := path.MarshalBinary()
