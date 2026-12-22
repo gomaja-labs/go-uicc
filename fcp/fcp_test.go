@@ -111,7 +111,14 @@ func TestInvalidFCP(t *testing.T) {
 	}
 }
 
+const (
+	masterFCP = "6220 82027821 83023F00 A506800171870100 8A0105 8B032F0601 C606900100830101"
+	berFCP    = "6221 82027921 83026F40 A50B8302001084010085020000 8A0105 8B032F0601 80020000"
+)
+
 func FuzzFCP(f *testing.F) {
+	f.Add(testutil.Hex(masterFCP))
+	f.Add(testutil.Hex(berFCP))
 	for _, s := range vectors {
 		f.Add(testutil.Hex(s))
 	}
@@ -245,6 +252,83 @@ func TestConditionLimits(t *testing.T) {
 	for _, o := range []bertlv.TLV{deep, cycle, shared} {
 		if err := ValidateRules([]bertlv.TLV{am, o}); !errors.Is(err, ErrSecurity) {
 			t.Error("accepted object beyond budget")
+		}
+	}
+}
+
+func TestMandatoryProprietaryObjects(t *testing.T) {
+	for _, tc := range []struct {
+		name, wire string
+		tags       []byte
+	}{
+		{"MF", masterFCP, []byte{0x80, 0x87}},
+		{"BER-TLV", berFCP, []byte{0x83, 0x84, 0x85}},
+	} {
+		raw := testutil.Hex(tc.wire)
+		v, err := Parse(raw)
+		if err != nil {
+			t.Fatal(tc.name, err)
+		}
+		testutil.Wire(t, v, raw)
+		missing := v
+		missing.Proprietary = nil
+		if !errors.Is(missing.Validate(), ErrTemplate) {
+			t.Error(tc.name, "missing A5")
+		}
+		for i, tag := range tc.tags {
+			for _, size := range []int{-1, len(v.Proprietary[i].Value) - 1} {
+				bad := v
+				bad.Proprietary = append([]bertlv.TLV(nil), v.Proprietary...)
+				if size < 0 {
+					bad.Proprietary = append(bad.Proprietary[:i], bad.Proprietary[i+1:]...)
+				} else {
+					bad.Proprietary[i].Value = bad.Proprietary[i].Value[:size]
+				}
+				if _, err := bad.MarshalBinary(); !errors.Is(err, ErrTemplate) {
+					t.Errorf("%s tag %X size %d: marshal %v", tc.name, tag, size, err)
+				}
+				obj, err := bertlv.ParseOne(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				obj.Children[2].Children = bad.Proprietary
+				wire, err := obj.MarshalBinary()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Parse(wire); !errors.Is(err, ErrTemplate) {
+					t.Errorf("%s tag %X size %d: parse %v", tc.name, tag, size, err)
+				}
+			}
+		}
+	}
+}
+
+func TestProprietaryFileTypes(t *testing.T) {
+	for _, tc := range []struct {
+		wire               string
+		allowed, forbidden []byte
+	}{
+		{vectors[0], nil, []byte{0x83, 0x84, 0x85, 0x86, 0x87}},
+		{vectors[3], []byte{0x83, 0x87}, []byte{0x84, 0x85, 0x86}},
+		{berFCP, []byte{0x86, 0xc0}, []byte{0x87}},
+	} {
+		v, err := Parse(testutil.Hex(tc.wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tag := range tc.allowed {
+			v.Proprietary = append(v.Proprietary, bertlv.TLV{Tag: bertlv.Tag(tag), Value: []byte{0, 1}})
+			if err := v.Validate(); err != nil {
+				t.Errorf("optional tag %X: %v", tag, err)
+			}
+		}
+		for _, tag := range tc.forbidden {
+			bad := v
+			bad.Proprietary = append(bad.Proprietary, bertlv.TLV{Tag: bertlv.Tag(tag), Value: []byte{0, 1}})
+			if !errors.Is(bad.Validate(), ErrTemplate) {
+				t.Errorf("accepted %X on %X", tag, v.Structure)
+			}
 		}
 	}
 }

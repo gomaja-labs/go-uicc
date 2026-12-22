@@ -114,7 +114,8 @@ func (s *Card) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, err
 	ch := s.channels[number]
 	var r apdu.Response
 	var err error
-	if c.INS == apdu.INSGetResponse && c.CLA&0xfc == 0 {
+	continuing := c.INS == apdu.INSGetResponse && c.CLA&0xfc == 0
+	if continuing {
 		r = s.getResponse(c, number, pending)
 	} else {
 		r, err = s.dispatch(ctx, c, number, ch)
@@ -126,7 +127,13 @@ func (s *Card) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, err
 		return apdu.Response{}, apdu.ErrLength
 	}
 	if len(r.Data) > c.Le && r.SW.Success() {
-		s.pending = continuation{number, bytes.Clone(r.Data[c.Le:]), r.SW}
+		// Own a handler's data once. GET RESPONSE (§12.1.1) already
+		// reads from that private buffer, so just advance the slice.
+		rest := r.Data[c.Le:]
+		if !continuing {
+			rest = bytes.Clone(rest)
+		}
+		s.pending = continuation{number, rest, r.SW}
 		r.Data = r.Data[:c.Le]
 		r.SW = lengthSW(0x6100, len(s.pending.data))
 	}

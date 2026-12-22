@@ -1,6 +1,8 @@
 package usim
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 	"time"
 
@@ -133,5 +135,18 @@ func TestSORTimer(t *testing.T) {
 		if inf != (seconds < 0) || d != time.Duration(max(0, seconds))*time.Second {
 			t.Errorf("%02X yielded %s, infinite=%t", timer, d, inf)
 		}
+	}
+}
+
+func TestACLFullFileLimit(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xff}, fs.MaxFileSize+1)
+	raw[0] = 0
+	v, err := ParseACL(raw[:fs.MaxFileSize])
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Wire(t, v, raw[:fs.MaxFileSize])
+	if _, err := ParseACL(raw); !errors.Is(err, fs.ErrSize) {
+		t.Fatalf("oversized ACL: %v", err)
 	}
 }

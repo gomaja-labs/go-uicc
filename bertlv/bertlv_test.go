@@ -78,27 +78,66 @@ func FuzzBER(f *testing.F) {
 	for _, s := range []string{"", "E1808101010000", "620482024121", "9F810101FF", "0184FFFFFFFF"} {
 		f.Add(testutil.Hex(s))
 	}
-	f.Fuzz(func(t *testing.T, b []byte) {
+	f.Fuzz(checkBER)
+}
+
+func TestIndefiniteSizeBoundary(t *testing.T) {
+	const limit = 16 << 20
+	// E1 80, five-byte primitive header, payload and two EOC octets.
+	// E1 83 xx xx xx needs one more byte than the indefinite wrapper.
+	for _, size := range []int{limit - 1, limit} {
+		b := make([]byte, size)
+		n := size - 9
+		copy(b, []byte{0xe1, 0x80, 0x81, 0x83, byte(n >> 16), byte(n >> 8), byte(n)})
 		vs, err := ParseWithLimits(b, Limits{AllowIndefinite: true})
 		if err != nil {
-			return
+			t.Fatal(err)
 		}
 		enc, err := Marshal(vs)
-		if err != nil {
-			t.Fatal(err)
+		if size == limit {
+			if !errors.Is(err, ErrLimit) {
+				t.Fatal(err)
+			}
+		} else if err != nil || len(enc) != limit {
+			t.Fatal(len(enc), err)
 		}
-		round, err := Parse(enc)
-		if err != nil {
-			t.Fatal(err)
+		checkBER(t, b)
+	}
+}
+
+func checkBER(t *testing.T, b []byte) {
+	vs, err := ParseWithLimits(b, Limits{AllowIndefinite: true})
+	if err != nil {
+		return
+	}
+	enc, err := Marshal(vs)
+	var limits Limits
+	if errors.Is(err, ErrLimit) {
+		// X.690 §8.1.3. Replacing an indefinite length and EOC with a
+		// definite length can grow both this object and its ancestors.
+		// Retry with only the byte budgets raised and prove the overflow.
+		defaults, _ := limits.defaults()
+		limits.MaxTotalBytes = 2 * defaults.MaxTotalBytes
+		limits.MaxValueLength = limits.MaxTotalBytes
+		enc, err = MarshalWithLimits(vs, limits)
+		if err == nil && len(enc) <= defaults.MaxTotalBytes {
+			t.Fatal("spurious BER limit")
 		}
-		enc2, err := Marshal(round)
-		if err != nil || !bytes.Equal(enc, enc2) {
-			t.Fatal("unstable BER")
-		}
-		if _, err := Parse(b); err == nil && !bytes.Equal(enc, b) {
-			t.Fatal("changed definite BER")
-		}
-	})
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	round, err := ParseWithLimits(enc, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc2, err := MarshalWithLimits(round, limits)
+	if err != nil || !bytes.Equal(enc, enc2) {
+		t.Fatal("unstable BER")
+	}
+	if _, err := Parse(b); err == nil && !bytes.Equal(enc, b) {
+		t.Fatal("changed definite BER")
+	}
 }
 
 func TestRecordPadding(t *testing.T) {

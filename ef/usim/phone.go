@@ -83,8 +83,8 @@ func (a *Address) encode(tp bool) ([]byte, error) {
 type MSISDN struct {
 	Alpha                 ef.Alpha
 	Number                *Address
-	Capability, Extension byte
-	Size                  int `diff:"-"`
+	Capability, Extension *byte // nil means unused (FF), record numbers start at one
+	Size                  int   `diff:"-"`
 }
 
 func (MSISDN) Format() ef.Format { return ef.Record(fs.EFMSISDN) }
@@ -99,7 +99,20 @@ func ParseMSISDN(b []byte) (MSISDN, error) {
 	if err != nil {
 		return MSISDN{}, err
 	}
-	v := MSISDN{Alpha: a, Size: len(b), Capability: tail[12], Extension: tail[13]}
+	v := MSISDN{Alpha: a, Size: len(b)}
+	// TS 31.102 V19.6.0 §§4.2.26, 4.4.2.3. FF is the unused
+	// identifier for both capability and extension records.
+	for i, dst := range []**byte{&v.Capability, &v.Extension} {
+		id := tail[12+i]
+		switch id {
+		case 0:
+			return MSISDN{}, ef.ErrInvalid
+		case 0xff:
+			continue
+		default:
+			*dst = &id
+		}
+	}
 	if !ef.AllFF(tail[:12]) {
 		v.Number, err = parseAddress(tail[:12], false)
 		if err != nil || strings.Contains(v.Number.Value, "c") {
@@ -139,7 +152,17 @@ func (v MSISDN) MarshalSize(n int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return alphaRecord(v.Alpha, append(tail, v.Capability, v.Extension), n)
+	for _, ref := range []*byte{v.Capability, v.Extension} {
+		id := byte(0xff)
+		if ref != nil {
+			if *ref == 0 {
+				return nil, ef.ErrInvalid
+			}
+			id = *ref
+		}
+		tail = append(tail, id)
+	}
+	return alphaRecord(v.Alpha, tail, n)
 }
 
 // SMSP is one short message service parameter record (§4.2.27).
@@ -149,6 +172,11 @@ type SMSP struct {
 	Destination, ServiceCentre *Address
 	PID, DCS, Validity         *byte
 	Size                       int `diff:"-"`
+	receivedDestination        Address
+}
+
+func (a *Address) reservedTPPlan() bool {
+	return a != nil && a.TONNPI > 0xd0 && a.TONNPI <= 0xdf
 }
 
 func (SMSP) Format() ef.Format { return ef.Record(fs.EFSMSP) }
@@ -181,6 +209,11 @@ func ParseSMSP(b []byte) (SMSP, error) {
 			return SMSP{}, err
 		}
 	}
+	// TS 23.040 V19.0.0 §9.1.2.5. Store a received reserved NPI
+	// unchanged, but never carry it over to a newly authored address.
+	if a := v.Destination; a.reservedTPPlan() {
+		v.receivedDestination = *a
+	}
 	for i, dst := range []**byte{&v.PID, &v.DCS, &v.Validity} {
 		octet := tail[25+i]
 		if tail[0]&(4<<i) == 0 {
@@ -196,6 +229,9 @@ func (v SMSP) MarshalBinary() ([]byte, error) { return v.MarshalSize(v.Size) }
 func (v SMSP) MarshalSize(n int) ([]byte, error) {
 	if n < v.Size {
 		return nil, fs.ErrSize
+	}
+	if a := v.Destination; a.reservedTPPlan() && *a != v.receivedDestination {
+		return nil, ef.ErrInvalid
 	}
 	tail := bytes.Repeat([]byte{255}, 28)
 	for i, a := range []*Address{v.Destination, v.ServiceCentre} {

@@ -190,6 +190,45 @@ func Parse(b []byte) (Template, error) {
 	return t, nil
 }
 
+// ETSI TS 102 221 V18.4.0 §11.1.1.4.6 C1, C4–C7 and §§11.1.1.4.6.1,
+// .4–.8. The file details and supported commands fields may grow.
+func (t Template) validProprietary() bool {
+	var memory, details, reserved, commands bool
+	for _, o := range t.Proprietary {
+		switch o.Tag {
+		case 0x83:
+			if t.Structure != DF && t.Structure != BERTLV || len(o.Value) < 2 {
+				return false
+			}
+			memory = true
+		case 0x84:
+			if t.Structure != BERTLV || len(o.Value) == 0 {
+				return false
+			}
+			details = true
+		case 0x85, 0x86:
+			if t.Structure != BERTLV || len(o.Value) < 2 {
+				return false
+			}
+			if o.Tag == 0x85 {
+				reserved = true
+			}
+		case 0x87:
+			if t.Structure != DF || len(o.Value) == 0 {
+				return false
+			}
+			commands = true
+		}
+	}
+	switch {
+	case t.FID == fs.MF:
+		return commands && t.Proprietary[0].Tag == 0x80 && len(t.Proprietary[0].Value) == 1
+	case t.Structure == BERTLV:
+		return memory && details && reserved
+	}
+	return true
+}
+
 // Validate checks table-level constraints. Proprietary extension payloads
 // remain the responsibility of their respective application.
 func (t Template) Validate() error {
@@ -212,9 +251,6 @@ func (t Template) Validate() error {
 		if !t.FID.Valid() && (t.FID != 0 || len(t.DFName) == 0) {
 			return ErrTemplate
 		}
-		if t.FID == fs.MF && (len(t.Proprietary) == 0 || t.Proprietary[0].Tag != 0x80) {
-			return ErrTemplate
-		}
 	} else {
 		if !t.FID.Valid() || t.FID == fs.MF || t.FID == fs.ADF || len(t.DFName) != 0 || t.PINStatus != nil {
 			return ErrTemplate
@@ -225,6 +261,9 @@ func (t Template) Validate() error {
 		if t.IsRecord() && t.FileSize != t.RecordLength*t.RecordCount {
 			return fs.ErrSize
 		}
+	}
+	if !t.validProprietary() {
+		return ErrTemplate
 	}
 	for _, o := range t.Extra {
 		if position(o.Tag) != 11 {

@@ -222,3 +222,60 @@ func TestTransferStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestUICCShortLengths(t *testing.T) {
+	ref := RecordRef{Mode: Absolute, SFI: 1, Number: 1}
+	for name, build := range map[string]func(int) (Command, error){
+		"read":         func(n int) (Command, error) { return ReadBinary(0, n) },
+		"read SFI":     func(n int) (Command, error) { return ReadBinarySFI(1, 0, n) },
+		"record":       ref.Read,
+		"get response": GetResponse,
+	} {
+		for _, n := range []int{-1, 0, 1, 255, 256, 257, MaxLe} {
+			c, err := build(n)
+			if n < 1 || n > 256 {
+				if !errors.Is(err, ErrLength) {
+					t.Errorf("%s Le=%d: %v", name, n, err)
+				}
+			} else if err != nil || c.Le != n || c.Case() != Case2S {
+				t.Errorf("%s Le=%d: %+v %v", name, n, c, err)
+			}
+		}
+	}
+	for name, build := range map[string]func([]byte) (Command, error){
+		"update":     func(b []byte) (Command, error) { return UpdateBinary(0, b) },
+		"update SFI": func(b []byte) (Command, error) { return UpdateBinarySFI(1, 0, b) },
+		"record":     ref.Update,
+	} {
+		for _, n := range []int{0, 1, 254, 255, 256, MaxLc} {
+			c, err := build(make([]byte, n))
+			if n == 0 || n > 255 {
+				if !errors.Is(err, ErrLength) {
+					t.Errorf("%s Lc=%d: %v", name, n, err)
+				}
+			} else if err != nil || len(c.Data) != n || c.Case() != Case3S {
+				t.Errorf("%s Lc=%d: %v %v", name, n, c.Case(), err)
+			}
+		}
+	}
+	testutil.Wire(t, Command{INS: INSReadBinary, Le: 257}, testutil.Hex("00B00000000101"))
+	testutil.Wire(t, Command{INS: INSUpdateBinary, Data: make([]byte, 256)}, append(testutil.Hex("00D60000000100"), make([]byte, 256)...))
+}
+
+func TestContinuationWarnings(t *testing.T) {
+	for _, s := range []StatusWord{0x62f1, 0x62f2, 0x62f3} {
+		if !s.MoreData() || s.Length() != 0 || s.Category() != Warning || s.Success() {
+			t.Errorf("%v: more=%v length=%d", s, s.MoreData(), s.Length())
+		}
+	}
+	for _, s := range []StatusWord{0x62f0, 0x62f4, 0x63f1, 0x63f2, SWEndOfFile} {
+		if s.MoreData() || s.Length() != 0 {
+			t.Error(s)
+		}
+	}
+	for _, s := range []StatusWord{0x61f1, 0x9ef1, 0x9ff1} {
+		if !s.MoreData() || s.Length() != 241 {
+			t.Error(s)
+		}
+	}
+}

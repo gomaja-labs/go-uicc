@@ -78,7 +78,7 @@ func decodeAPN(b []byte) (string, error) {
 // ParseACL reads the APN count and label sequences in EF_ACL (3GPP TS
 // 31.102 V19.6.0 §4.2.48).
 func ParseACL(b []byte) (ACL, error) {
-	if len(b) < 2 {
+	if len(b) < 2 || len(b) > fs.MaxFileSize {
 		return ACL{}, fs.ErrSize
 	}
 	objs, _, err := bertlv.ParsePadded(b[1:])

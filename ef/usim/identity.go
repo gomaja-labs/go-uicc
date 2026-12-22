@@ -147,12 +147,19 @@ func (v SPN) MarshalBinary() ([]byte, error) {
 }
 
 // UST and EST are independent service tables (§§4.2.8 and 4.2.47).
-// Service numbers are one-based in both files.
-type UST struct{ ef.Services }
+// Service numbers are one-based in both files. Only nonconforming input
+// needs an immutable copy to distinguish re-encoding from an edit.
+type UST struct {
+	ef.Services
+	received string
+}
 
 // EST describes enabled services. A service number has meaning within its
 // own table.
-type EST struct{ ef.Services }
+type EST struct {
+	ef.Services
+	received string
+}
 
 // ServiceSMSPP denotes SMS-PP data download in EF_UST (3GPP TS 31.102
 // V19.6.0 §4.2.8).
@@ -163,11 +170,104 @@ func (EST) Format() ef.Format { return ef.Format{FID: fs.EFEST, Unit: 1} }
 
 // ParseUST reads the USIM service availability bitmap (3GPP TS 31.102
 // V19.6.0 §4.2.8).
-func ParseUST(b []byte) (UST, error) { s, err := ef.ParseServices(b); return UST{s}, err }
+func ParseUST(b []byte) (UST, error) {
+	s, err := ef.ParseServices(b)
+	v := UST{Services: s}
+	if err == nil && v.Validate() != nil {
+		v.received = string(s)
+	}
+	return v, err
+}
 
 // ParseEST reads the enabled service bitmap (3GPP TS 31.102 V19.6.0
 // §4.2.47).
-func ParseEST(b []byte) (EST, error) { s, err := ef.ParseServices(b); return EST{s}, err }
+func ParseEST(b []byte) (EST, error) {
+	s, err := ef.ParseServices(b)
+	v := EST{Services: s}
+	if err == nil && v.Validate() != nil {
+		v.received = string(s)
+	}
+	return v, err
+}
+
+// Validate checks the UST for provisioning even if it came from ParseUST.
+// Use ValidateProvisioning(true) when an ISIM is present.
+func (v UST) Validate() error { return v.ValidateProvisioning(false) }
+
+// ValidateProvisioning checks the service bits and dependencies in TS 31.102
+// V19.6.0 §4.2.8. Supply the actual ISIM presence before provisioning.
+// Service 125 has no effect without 124, so reject that combination
+// when authoring a table.
+func (v UST) ValidateProvisioning(isimPresent bool) error {
+	if len(v.Services) == 0 || len(v.Services) > fs.MaxFileSize {
+		return fs.ErrSize
+	}
+	// Byte 5 is optional, but its low bit must be set when present.
+	// Only 26 and 98 are RFU (zero per ETSI TS 102 221 V18.4.0 §3.4).
+	// TS 31.102 V19.6.0 §4.2.8 separately says to ignore service 50.
+	if len(v.Services) >= 5 && !v.Service(33) || v.Service(26) || v.Service(98) {
+		return ef.ErrInvalid
+	}
+	if (v.Service(46) || v.Service(129)) && !v.Service(45) ||
+		v.Service(123) && !v.Service(133) ||
+		v.Service(125) && !v.Service(124) ||
+		isimPresent && (v.Service(95) || v.Service(99) || v.Service(115)) {
+		return ef.ErrInvalid
+	}
+	return nil
+}
+
+// Validate checks the EST for provisioning even if it came from ParseEST.
+func (v EST) Validate() error { return v.ValidateProvisioning() }
+
+// ValidateProvisioning requires every unused bit to be zero. Only FDN,
+// BDN and ACL are defined (TS 31.102 V19.6.0 §4.2.47).
+func (v EST) ValidateProvisioning() error {
+	if len(v.Services) == 0 || len(v.Services) > fs.MaxFileSize {
+		return fs.ErrSize
+	}
+	if v.Services[0]&^7 != 0 || len(bytes.TrimRight(v.Services[1:], "\x00")) != 0 {
+		return ef.ErrInvalid
+	}
+	return nil
+}
+
+// MarshalBinary checks service bits independent of ISIM presence.
+// An unchanged table read from a card can always be re-encoded.
+func (v UST) MarshalBinary() ([]byte, error) {
+	if err := v.Validate(); err != nil && string(v.Services) != v.received {
+		return nil, err
+	}
+	return v.Services.MarshalBinary()
+}
+
+// MarshalSize validates the complete FCP-sized UST. Padding can introduce
+// byte 5, and only an exact re-encoding may preserve invalid service bits.
+func (v UST) MarshalSize(n int) ([]byte, error) {
+	if n == len(v.Services) {
+		return v.MarshalBinary()
+	}
+	if len(v.Services) == 0 {
+		return nil, fs.ErrSize
+	}
+	b, err := fs.Pad(v.Services, n, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := (UST{Services: b}).Validate(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// MarshalBinary rejects newly set reserved bits but preserves an
+// unchanged table read from a card.
+func (v EST) MarshalBinary() ([]byte, error) {
+	if err := v.Validate(); err != nil && string(v.Services) != v.received {
+		return nil, err
+	}
+	return v.Services.MarshalBinary()
+}
 
 // HPPLMN is the encoded search period (§4.2.6 and TS 23.122
 // V19.7.0 §4.4.3.3). Zero disables periodic searches.

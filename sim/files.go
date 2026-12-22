@@ -71,7 +71,11 @@ func directory(id fs.FID, name aid.AID, exclusive bool) *node {
 		PINStatus:          []byte{0x90, 1, 0x80, 0x83, 1, 1},
 	}
 	if id == fs.MF {
-		t.Proprietary = []bertlv.TLV{{Tag: 0x80, Value: []byte{0x71}}}
+		// TS 102 221 V18.4.0 §11.1.1.4.6.8. No TERMINAL CAPABILITY.
+		t.Proprietary = []bertlv.TLV{
+			{Tag: 0x80, Value: []byte{0x71}},
+			{Tag: 0x87, Value: []byte{0}},
+		}
 	}
 	return &node{name: name, template: t, children: make(map[fs.FID]*node)}
 }

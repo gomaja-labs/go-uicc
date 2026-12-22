@@ -1,11 +1,13 @@
 package usim
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/gomaja-labs/go-uicc/ef"
+	"github.com/gomaja-labs/go-uicc/fcp"
 	"github.com/gomaja-labs/go-uicc/fs"
 	"github.com/gomaja-labs/go-uicc/internal/eftest"
 	"github.com/gomaja-labs/go-uicc/internal/testutil"
@@ -44,7 +46,13 @@ func TestHardwareSPN(t *testing.T) {
 }
 
 func TestHardwareUST(t *testing.T) {
-	v := eftest.Check(t, ParseUST, fs.EFUST, c2tUST, "00")
+	// This card advertises 123 without 133. Only the original size is lossless.
+	raw := testutil.Hex(c2tUST)
+	v, err := ParseUST(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Wire(t, v, raw)
 	want := []int{2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 27, 28, 29, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 48, 57, 58, 64, 65, 71, 73, 74, 85, 89, 99, 122, 123, 124, 125, 126, 127}
 	if !slices.Equal(v.Enabled(), want) || !v.Service(28) || ServiceSMSPP != 28 {
 		t.Error(v.Enabled())
@@ -110,10 +118,131 @@ func TestBadIdentity(t *testing.T) {
 func FuzzIMSI(f *testing.F)     { eftest.Fuzz(f, ParseIMSI, "080910101032547698", "0831016210325476F8") }
 func FuzzAD(f *testing.F)       { eftest.Fuzz(f, ParseAD, c2tAD, mudiAD) }
 func FuzzUST(f *testing.F)      { eftest.Fuzz(f, ParseUST, c2tUST) }
-func FuzzEST(f *testing.F)      { eftest.Fuzz(f, ParseEST, "07") }
+func FuzzEST(f *testing.F)      { eftest.Fuzz(f, ParseEST, "07", "08", "0701") }
 func FuzzHPPLMN(f *testing.F)   { eftest.Fuzz(f, ParseHPPLMN, mudiHPPLMN) }
 func FuzzEHPLMNPI(f *testing.F) { eftest.Fuzz(f, ParseEHPLMNPI, "00", "01", "02") }
 func FuzzLRPLMNSI(f *testing.F) { eftest.Fuzz(f, ParseLRPLMNSI, "00", "01") }
 func FuzzSPN(f *testing.F) {
 	eftest.Fuzz(f, ParseSPN, c2tSPN, mudiSPN, "01804E2D6587FFFFFFFFFFFFFFFFFFFFFF")
+}
+
+func TestServiceProvisioning(t *testing.T) {
+	if (UST{}).Validate() == nil || (EST{}).Validate() == nil {
+		t.Fatal("empty service table")
+	}
+	withService := func(n int) UST {
+		t.Helper()
+		v := UST{Services: make(ef.Services, 17)}
+		if err := v.Set(33, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Set(n, true); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, dep := range [][2]int{{46, 45}, {129, 45}, {123, 133}, {125, 124}} {
+		v := withService(dep[0])
+		if _, err := v.MarshalBinary(); err == nil {
+			t.Errorf("authored %d without %d", dep[0], dep[1])
+		}
+		got, err := ParseUST(v.Services)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.Wire(t, got, v.Services)
+		if got.ValidateProvisioning(false) == nil {
+			t.Errorf("accepted %d without %d", dep[0], dep[1])
+		}
+		got.Services[0] ^= 1
+		if _, err := got.MarshalBinary(); err == nil {
+			t.Errorf("edited UST without %d", dep[1])
+		}
+		if err := v.Set(dep[1], true); err != nil {
+			t.Fatal(err)
+		}
+		testutil.Wire(t, v, v.Services)
+	}
+	for _, n := range []int{95, 99, 115} {
+		v := withService(n)
+		if v.Validate() != nil || v.ValidateProvisioning(true) == nil {
+			t.Errorf("ISIM conflict for service %d", n)
+		}
+	}
+	for _, raw := range [][]byte{{8}, {0x80}, {7, 1}, {0, 0, 0x80}} {
+		v := EST{Services: raw}
+		if _, err := v.MarshalBinary(); err == nil {
+			t.Errorf("authored reserved EST bits %X", raw)
+		}
+		got, err := ParseEST(raw)
+		if err != nil || !errors.Is(got.Validate(), ef.ErrInvalid) {
+			t.Fatal(got, err)
+		}
+		testutil.Wire(t, got, raw)
+		got.Services[0] ^= 1
+		if _, err := got.MarshalBinary(); err == nil {
+			t.Error("modified invalid EST")
+		}
+	}
+	testutil.Wire(t, EST{Services: []byte{7, 0}}, []byte{7, 0})
+}
+
+func TestUSTProvisioningBits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  ef.Services
+	}{
+		{"missing service 33", ef.Services{0, 0, 0, 0, 0}},
+		{"RFU 26", ef.Services{3: 2}},
+		{"RFU 98", ef.Services{4: 1, 12: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := UST{Services: tc.raw}
+			if err := v.Validate(); !errors.Is(err, ef.ErrInvalid) {
+				t.Errorf("validate %X: %v", tc.raw, err)
+			}
+			if _, err := v.MarshalBinary(); !errors.Is(err, ef.ErrInvalid) {
+				t.Errorf("marshal %X: %v", tc.raw, err)
+			}
+			parsed, err := ParseUST(tc.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := parsed.Validate(); !errors.Is(err, ef.ErrInvalid) {
+				t.Errorf("validate parsed %X: %v", tc.raw, err)
+			}
+			testutil.Wire(t, parsed, tc.raw)
+			tpl := fcp.Template{FID: fs.EFUST, FileDescriptor: fcp.FileDescriptor{Structure: fcp.Transparent}, FileSize: len(tc.raw)}
+			if b, err := ef.MarshalFor(parsed, tpl); err != nil || !slices.Equal(b, tc.raw) {
+				t.Errorf("unchanged UST: %X %v", b, err)
+			}
+			tpl.FileSize++
+			if _, err := ef.MarshalFor(parsed, tpl); !errors.Is(err, ef.ErrInvalid) {
+				t.Errorf("extended invalid UST: %v", err)
+			}
+			parsed.Services[0] ^= 1
+			if _, err := parsed.MarshalBinary(); !errors.Is(err, ef.ErrInvalid) {
+				t.Errorf("edited invalid UST: %v", err)
+			}
+		})
+	}
+}
+
+func TestUSTPadding(t *testing.T) {
+	eftest.Check(t, ParseUST, fs.EFUST, "0000000001", "00")
+	v := UST{Services: ef.Services{1, 0, 0, 0}}
+	testutil.Wire(t, v, v.Services)
+	tpl := fcp.Template{FID: fs.EFUST, FileDescriptor: fcp.FileDescriptor{Structure: fcp.Transparent}, FileSize: 4}
+	if _, err := ef.MarshalFor(UST{}, tpl); !errors.Is(err, fs.ErrSize) {
+		t.Errorf("padded empty UST: %v", err)
+	}
+	if b, err := ef.MarshalFor(UST{Services: ef.Services{1}}, tpl); err != nil || !slices.Equal(b, v.Services) {
+		t.Errorf("padded to four bytes: %X %v", b, err)
+	}
+	for _, size := range []int{5, 6} {
+		tpl.FileSize = size
+		if _, err := ef.MarshalFor(v, tpl); !errors.Is(err, ef.ErrInvalid) {
+			t.Errorf("padded to %d bytes without service 33: %v", size, err)
+		}
+	}
 }

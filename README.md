@@ -79,6 +79,11 @@ func main() {
 }
 ```
 
+Before provisioning, call `table.ValidateProvisioning(isimPresent)` for a
+UST or `enabled.ValidateProvisioning()` for an EST. Encoding checks new
+and edited tables, except for rules that depend on the presence of an ISIM.
+A table read from a card can be re-encoded unchanged even if validation fails.
+
 For the complete SELECT, FCP and READ BINARY sequence, run the
 [simulator examples](sim/example_test.go). The second example handles a
 REFRESH through FETCH and TERMINAL RESPONSE. The
@@ -112,7 +117,8 @@ the limits of each profile.
 * `apdu.Command.Le` is a byte count. Zero omits Le, 256 encodes as short
   `00` and 65,536 as extended `0000`. Set `Extended` to retain extended
   framing for a smaller command. `WithChannel` rejects a class conversion
-  that would lose a secure messaging indication.
+  that would lose a secure messaging indication. The UICC binary, record and
+  GET RESPONSE constructors use short lengths (Lc up to 255, Le up to 256).
 * `bertlv.Parse` accepts definite lengths. The defaults cap depth at 32,
   the tree at 65,536 objects, and both input and individual values at
   16 MiB. `ParseWithLimits` can enable constructed indefinite lengths.
@@ -124,7 +130,12 @@ the limits of each profile.
   command limit and the 256-byte FETCH response limit.
 * `fcp.Parse` decodes the `62` template. `ContentSize` returns one record
   length or the whole transparent file size. `EffectiveSFI` distinguishes
-  an omitted short identifier from an explicitly empty one.
+  an omitted short identifier from an explicitly empty one. The MF requires
+  proprietary tags `80` and `87`. BER-TLV EFs require `83`, `84` and `85`.
+* In `usim.MSISDN`, `Capability` and `Extension` are optional byte pointers.
+  Use `nil` for unused references (wire `FF`) and record numbers 1–254
+  otherwise. Alphanumeric SMSP destinations require TON/NPI `D0`. A received
+  reserved numbering plan is preserved while that destination is unchanged.
 * Call `MarshalBinary` to re-encode a parsed EF and `ef.MarshalFor` to check
   the target FID, structure, size and slot alignment before an update.
   The latter fills spare service bits with zero and unused file space with
@@ -151,6 +162,8 @@ Both follow-up options default to off.
 * `AutoGetResponse` follows `61xx` on the same logical channel for plain,
   unchained commands. The defaults allow 256 continuations and 65,536
   accumulated bytes. `9Exx` and `9Fxx` are returned to the caller.
+  Warnings `62F1`–`62F3` also report `MoreData()`, with `Length()` zero.
+  The caller chooses the next command for the active procedure.
 * `RetryReadOnly` allows one `6Cxx` length correction for eligible plain
   reads, GET RESPONSE and non-indicating STATUS. It skips SFI selection,
   relative records, SELECT, FETCH, channel management and updates.
@@ -160,7 +173,8 @@ chunks. Separate calls can interleave. Coordinate a multi-call selection
 sequence or use a dedicated logical channel. `OpenChannel` issues MANAGE
 CHANNEL. Use the resulting handle for commands and close it when finished.
 Raw `Session.Transmit` calls cannot use a leased channel. A handle cannot
-be reused after a successful close or a lost close response. If the card or
+be reused after a successful close or a lost close response. Cancellation
+before transport dispatch leaves the handle open for another close. If the card or
 modem assigns a duplicate ID, the manager retires the old handle, attempts
 one close and reports the duplicate even if cleanup fails.
 
@@ -171,8 +185,10 @@ No chunk is replayed for that warning. For VERIFY PIN the same code means
 verification failed with `x` attempts left. A failed transfer returns the
 prefix read or the count of acknowledged bytes. An interrupted
 write may already have reached the card. Check the file before deciding how
-to recover. If `91xx` interrupts a transfer, handle the pending command before
-resuming. Use `Transmit` when every intermediate status is needed.
+to recover. On `91xx`, both helpers return the completed data or count and
+an `*apdu.StatusError`, even for the final chunk. Use `SW.Length()` for FETCH.
+Handle the pending command before resuming at the first unconfirmed byte.
+Use `Transmit` when every intermediate status is needed.
 
 For modems, `at.New(rw)` uses a dedicated `io.ReadWriter` with verbose
 results and an optional echo. The caller configures and closes the stream.

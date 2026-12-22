@@ -242,3 +242,67 @@ func TestRejectExtendedToolkitAPDUs(t *testing.T) {
 		send(t, s, cmd, apdu.SWWrongLength)
 	}
 }
+
+func BenchmarkGetResponse64KiB(b *testing.B) {
+	s := sim.New()
+	data := make([]byte, 64<<10)
+	err := s.AddADF(aid.USIM, application(func(context.Context, apdu.Command) (apdu.Response, error) {
+		return apdu.Response{Data: data, SW: apdu.SWSuccess}, nil
+	}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	if r, err := s.Transmit(ctx, selectApp(aid.USIM)); err != nil || r.SW != apdu.SWSuccess {
+		b.Fatal(r.SW, err)
+	}
+	get, err := apdu.GetResponse(256)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	for b.Loop() {
+		r, err := s.Transmit(ctx, apdu.Command{CLA: 0x80, INS: 0x73})
+		if err != nil || r.SW != 0x6100 {
+			b.Fatal(r.SW, err)
+		}
+		for left := len(data); left > 0; left -= get.Le {
+			r, err = s.Transmit(ctx, get)
+			want := apdu.StatusWord(0x6100)
+			if left == get.Le {
+				want = apdu.SWSuccess
+			}
+			if err != nil || len(r.Data) != get.Le || r.SW != want {
+				b.Fatal(len(r.Data), r.SW, err)
+			}
+		}
+	}
+}
+
+func TestContinuationOwnership(t *testing.T) {
+	s := sim.New()
+	data := bytes.Repeat([]byte{0x42}, 514)
+	must(t, s.AddADF(aid.USIM, application(func(context.Context, apdu.Command) (apdu.Response, error) {
+		return apdu.Response{Data: data, SW: 0x9110}, nil
+	})))
+	send(t, s, selectApp(aid.USIM), apdu.SWSuccess)
+	first := send(t, s, apdu.Command{CLA: 0x80, INS: 0x73, Le: 1}, 0x6100)
+	clear(data)
+	if !bytes.Equal(first, []byte{0x42}) {
+		t.Fatal(first)
+	}
+	for _, sw := range []apdu.StatusWord{0x6100, 0x6101, 0x9110} {
+		get, err := apdu.GetResponse(256)
+		must(t, err)
+		got := send(t, s, get, sw)
+		n := 256
+		if sw == 0x9110 {
+			n = 1
+		}
+		if !bytes.Equal(got, bytes.Repeat([]byte{0x42}, n)) {
+			t.Fatal(got)
+		}
+		clear(got[:cap(got)])
+	}
+}
