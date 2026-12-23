@@ -334,3 +334,10 @@ func TestUnambiguousFIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestMasterFileSystemCommands(t *testing.T) {
+	v := described(t, sim.New(), selectID(fs.MF))
+	if len(v.Proprietary) != 2 || v.Proprietary[1].Tag != 0x87 || !bytes.Equal(v.Proprietary[1].Value, []byte{0}) {
+		t.Fatal(v.Proprietary)
+	}
+}

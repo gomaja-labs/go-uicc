@@ -138,6 +138,19 @@ func (s *Session) exchange(ctx context.Context, c apdu.Command) (apdu.Response, 
 	if c.Case() == "" {
 		return apdu.Response{}, apdu.ErrLength
 	}
+	if err := ctx.Err(); err != nil {
+		return apdu.Response{}, err
+	}
+	return s.dispatch(ctx, c)
+}
+
+// dispatch invokes the transport unconditionally for the first command.
+// Its caller has checked the command and context under the session gate.
+func (s *Session) dispatch(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+	r, err := s.link.Transmit(ctx, c)
+	if err != nil {
+		return apdu.Response{}, err
+	}
 	channel := apdu.Channel(c.CLA)
 	// A continuation may itself require command chaining or protection.
 	// Let the caller handle those exchanges without changing their CLA.
@@ -145,10 +158,6 @@ func (s *Session) exchange(ctx context.Context, c apdu.Command) (apdu.Response, 
 	auto := s.opts.AutoGetResponse && err == nil && c.CLA == plain
 	var out apdu.Response
 	for follow := 0; ; follow++ {
-		r, err := s.send(ctx, c)
-		if err != nil {
-			return out, err
-		}
 		if s.opts.RetryReadOnly && r.SW.SW1() == 0x6C && len(r.Data) == 0 && retryable(c) && c.Le != r.SW.Length() {
 			c.Le = r.SW.Length()
 			r, err = s.send(ctx, c)
@@ -172,6 +181,10 @@ func (s *Session) exchange(ctx context.Context, c apdu.Command) (apdu.Response, 
 			return out, err
 		}
 		c, err = c.WithChannel(channel)
+		if err != nil {
+			return out, err
+		}
+		r, err = s.send(ctx, c)
 		if err != nil {
 			return out, err
 		}
@@ -253,7 +266,7 @@ func (s *Session) OpenChannel(ctx context.Context) (*Channel, error) {
 
 // Close retires the lease after success or a lost response. An explicit
 // rejection by the card leaves the lease active. A cancelled call that
-// never acquires the session leaves it untouched.
+// never reaches the transport leaves it untouched.
 func (ch *Channel) Close(ctx context.Context) error {
 	if err := ch.acquire(ctx); err != nil {
 		return err
@@ -264,7 +277,10 @@ func (ch *Channel) Close(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r, err := s.exchange(ctx, c)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r, err := s.dispatch(ctx, c)
 	if err != nil {
 		// The close may have reached the card. Do not send further
 		// commands to a potentially reassigned channel.

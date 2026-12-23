@@ -64,7 +64,8 @@ func MarshalFor(v File, t fcp.Template) ([]byte, error) {
 	if spec.Unit < 0 || spec.Unit > 0 && n%spec.Unit != 0 {
 		return nil, fs.ErrSize
 	}
-	// Right-aligned records have to enlarge the alpha field, not the tail.
+	// Some codecs need the final size to place padding (right-aligned
+	// records) or validate the padded contents (USIM service table).
 	if sized, ok := v.(interface{ MarshalSize(int) ([]byte, error) }); ok {
 		b, e := sized.MarshalSize(n)
 		if e != nil {

@@ -33,7 +33,7 @@ func TestNetworkNames(t *testing.T) {
 
 func TestPhoneRecords(t *testing.T) {
 	m := eftest.Check(t, ParseMSISDN, fs.EFMSISDN, msisdn, strings.Repeat("FF", 14))
-	if m.Alpha.Text != "AB" || m.Number == nil || m.Number.TONNPI != 0x91 || m.Number.Value != "12345" || m.Extension != 255 {
+	if m.Alpha.Text != "AB" || m.Number == nil || m.Number.TONNPI != 0x91 || m.Number.Value != "12345" || m.Extension != nil || m.Capability != nil {
 		t.Fatal(m)
 	}
 	s := eftest.Check(t, ParseSMSP, fs.EFSMSP, smsp, strings.Repeat("FF", 28))
@@ -60,7 +60,9 @@ func TestPhoneRecords(t *testing.T) {
 func FuzzPNN(f *testing.F)    { eftest.Fuzz(f, ParsePNN, pnn, "43028141") }
 func FuzzOPL(f *testing.F)    { eftest.Fuzz(f, ParseOPL, opl) }
 func FuzzMSISDN(f *testing.F) { eftest.Fuzz(f, ParseMSISDN, msisdn, strings.Repeat("FF", 14)) }
-func FuzzSMSP(f *testing.F)   { eftest.Fuzz(f, ParseSMSP, smsp, strings.Repeat("FF", 28)) }
+func FuzzSMSP(f *testing.F) {
+	eftest.Fuzz(f, ParseSMSP, smsp, strings.Repeat("FF", 28), "FE09D1E8329BFD06"+strings.Repeat("FF", 20))
+}
 
 func TestDiallingSymbols(t *testing.T) {
 	b := testutil.Hex("0391BADC" + strings.Repeat("FF", 10))
@@ -85,5 +87,60 @@ func TestDiallingSymbols(t *testing.T) {
 	x, err := ParseSMSP(wire)
 	if err != nil || x.Destination == nil || x.Destination.Value != "*#abc" {
 		t.Fatal(x, err)
+	}
+}
+
+func TestMSISDNReferences(t *testing.T) {
+	v := MSISDN{Number: &Address{TONNPI: 0x91, Value: "12345"}}
+	raw := testutil.Hex(msisdn)[4:]
+	testutil.Wire(t, v, raw)
+	for _, i := range []int{12, 13} {
+		ref := new(byte)
+		if i == 12 {
+			v.Capability = ref
+		} else {
+			v.Extension = ref
+		}
+		if _, err := v.MarshalBinary(); err == nil {
+			t.Errorf("encoded zero reference at %d", i)
+		}
+		for _, id := range []byte{1, 254} {
+			*ref = id
+			raw[i] = id
+			testutil.Wire(t, v, raw)
+			parsed, err := ParseMSISDN(raw)
+			if err != nil || len(ef.Diff(v, parsed)) != 0 {
+				t.Fatal(parsed, err)
+			}
+		}
+		b := bytes.Clone(raw)
+		b[i] = 0
+		if _, err := ParseMSISDN(b); err == nil {
+			t.Errorf("accepted zero reference at %d", i)
+		}
+	}
+}
+
+func TestSMSPAlphanumericNPI(t *testing.T) {
+	v := SMSP{Destination: &Address{TONNPI: 0xd0, Value: "hello"}}
+	raw, err := v.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for npi := byte(1); npi <= 15; npi++ {
+		raw[2] = 0xd0 | npi
+		v.Destination.TONNPI = raw[2]
+		if _, err := v.MarshalBinary(); err == nil {
+			t.Errorf("authored %02X", raw[2])
+		}
+		got, err := ParseSMSP(raw)
+		if err != nil || got.Destination == nil || *got.Destination != *v.Destination {
+			t.Fatal(got, err)
+		}
+		testutil.Wire(t, got, raw)
+		got.Destination.Value = "other"
+		if _, err := got.MarshalBinary(); err == nil {
+			t.Errorf("changed destination with %02X", raw[2])
+		}
 	}
 }

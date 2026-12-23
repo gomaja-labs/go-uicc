@@ -20,12 +20,15 @@ func binaryAcknowledged(sw apdu.StatusWord) bool {
 	return sw.Success() || retried
 }
 
-// ReadBinary reads exactly size bytes on the basic channel.
+// ReadBinary reads exactly size bytes on the basic channel. A pending
+// FETCH is reported as *apdu.StatusError even when all bytes were read.
 func (s *Session) ReadBinary(ctx context.Context, offset, size int) ([]byte, error) {
 	return s.channels[0].ReadBinary(ctx, offset, size)
 }
 
 // ReadBinary returns the prefix received before a failure or EOF.
+// On 91xx it returns the data and *apdu.StatusError even for the final
+// chunk. SW.Length() gives the FETCH length (TS 102 221 V18.4.0 §7.4.2.1).
 func (ch *Channel) ReadBinary(ctx context.Context, offset, size int) ([]byte, error) {
 	if !inRange(offset, size) {
 		return nil, apdu.ErrParameters
@@ -58,26 +61,26 @@ func (ch *Channel) ReadBinary(ctx context.Context, offset, size int) ([]byte, er
 		if err != nil {
 			return data, err
 		}
-		if !binaryAcknowledged(r.SW) {
+		if !binaryAcknowledged(r.SW) || r.SW.SW1() == 0x91 {
 			return data, &apdu.StatusError{SW: r.SW}
 		}
 		if len(r.Data) == 0 {
 			return data, ErrResponse
-		}
-		if r.SW.SW1() == 0x91 && len(data) < size {
-			return data, &apdu.StatusError{SW: r.SW}
 		}
 	}
 	return data, nil
 }
 
 // UpdateBinary writes on the basic channel, returning the confirmed count.
+// A pending FETCH is reported as *apdu.StatusError even after a full write.
 func (s *Session) UpdateBinary(ctx context.Context, offset int, data []byte) (int, error) {
 	return s.channels[0].UpdateBinary(ctx, offset, data)
 }
 
 // UpdateBinary reports only acknowledged bytes. An interrupted chunk
-// may have reached the card. The session never replays it.
+// may have reached the card. The session never replays it. A 91xx counts
+// the chunk and returns *apdu.StatusError with the pending FETCH length
+// (TS 102 221 V18.4.0 §7.4.2.1), including after the final chunk.
 func (ch *Channel) UpdateBinary(ctx context.Context, offset int, data []byte) (int, error) {
 	if !inRange(offset, len(data)) {
 		return 0, apdu.ErrParameters
@@ -110,7 +113,7 @@ func (ch *Channel) UpdateBinary(ctx context.Context, offset int, data []byte) (i
 			return done, &apdu.StatusError{SW: r.SW}
 		}
 		done = end
-		if r.SW.SW1() == 0x91 && done < len(data) {
+		if r.SW.SW1() == 0x91 {
 			return done, &apdu.StatusError{SW: r.SW}
 		}
 	}

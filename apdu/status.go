@@ -10,6 +10,9 @@ const (
 	SWSuccess            StatusWord = 0x9000
 	SWBusy               StatusWord = 0x9300
 	SWEndOfFile          StatusWord = 0x6282
+	SWMoreData           StatusWord = 0x62F1
+	SWMoreDataProactive  StatusWord = 0x62F2
+	SWResponseAvailable  StatusWord = 0x62F3
 	SWInvalidated        StatusWord = 0x6283
 	SWWrongLength        StatusWord = 0x6700
 	SWChannelUnsupported StatusWord = 0x6881
@@ -94,13 +97,22 @@ func (s StatusWord) Success() bool {
 	}
 }
 
-// MoreData includes legacy 9Exx download errors with pending response
-// bytes. It does not imply success.
-func (s StatusWord) MoreData() bool { return s.Category() == ResponseAvailable || s.SW1() == 0x9E }
+// MoreData reports pending data, including legacy 9Exx and the warnings in
+// ETSI TS 102 221 V18.4.0 table 10.9. The next command depends on the
+// procedure (e.g. RETRIEVE DATA §11.3.1.1). Only 61xx is auto-followed.
+func (s StatusWord) MoreData() bool {
+	switch s {
+	case SWMoreData, SWMoreDataProactive, SWResponseAvailable:
+		return true
+	}
+	return s.Category() == ResponseAvailable || s.SW1() == 0x9E
+}
 
 // Length decodes SW2 for length-bearing status words, including 00 as 256.
+// Zero means the status conveys no byte count.
 func (s StatusWord) Length() int {
-	if s.MoreData() || s.SW1() == 0x6c || s.SW1() == 0x91 {
+	switch s.SW1() {
+	case 0x61, 0x6C, 0x91, 0x9E, 0x9F:
 		return shortLength(s.SW2())
 	}
 	return 0
@@ -115,7 +127,9 @@ func (s StatusWord) Retries() (int, bool) {
 }
 
 var descriptions = map[StatusWord]string{
-	SWSuccess: "success", SWEndOfFile: "end of file", SWInvalidated: "file invalidated",
+	SWMoreData: "more data available", SWMoreDataProactive: "more data available and proactive command pending",
+	SWResponseAvailable: "response data available",
+	SWSuccess:           "success", SWEndOfFile: "end of file", SWInvalidated: "file invalidated",
 	SWWrongLength: "wrong length", SWChannelUnsupported: "logical channel not supported",
 	SWSMUnsupported: "secure messaging not supported", SWIncompatible: "incompatible file structure",
 	SWSecurity: "security status not satisfied", SWBlocked: "authentication method blocked",
@@ -135,7 +149,7 @@ func (s StatusWord) String() string {
 	return fmt.Sprintf("%04X (%s)", uint16(s), label)
 }
 
-// StatusError retains a non-success status returned by a high-level operation.
+// StatusError retains a status requiring caller action, including a pending FETCH.
 type StatusError struct{ SW StatusWord }
 
 func (e *StatusError) Error() string { return "card returned " + e.SW.String() }

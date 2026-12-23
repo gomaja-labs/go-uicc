@@ -402,3 +402,98 @@ func TestRawTransmitRespectsLease(t *testing.T) {
 		}
 	}
 }
+
+// Cancel as acquire returns its successful context check, with the gate held.
+type cancelAfterAcquire struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterAcquire) Err() error {
+	err := c.Context.Err()
+	c.cancel()
+	return err
+}
+
+func TestCloseCancelledWithGateHeld(t *testing.T) {
+	s := scripted(t, Options{}, exchange{"0070000001", "029000"}, exchange{"00708002", "9000"})
+	ch, err := s.OpenChannel(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := ch.Close(cancelAfterAcquire{ctx, cancel}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := ch.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloseCancelledAfterDispatch(t *testing.T) {
+	for _, follow := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		s := NewSession(funcLink(func(_ context.Context, c apdu.Command) (apdu.Response, error) {
+			if c.P1 == 0 && c.INS == apdu.INSManageChannel {
+				return apdu.Response{Data: []byte{2}, SW: apdu.SWSuccess}, nil
+			}
+			if c.INS != apdu.INSManageChannel || c.P2 != 2 {
+				t.Fatalf("unexpected command %+v", c)
+			}
+			cancel()
+			if follow {
+				return apdu.Response{SW: 0x6101}, nil
+			}
+			return apdu.Response{}, context.Canceled
+		}), Options{AutoGetResponse: true})
+		ch, err := s.OpenChannel(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		err = ch.Close(ctx)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := ch.Close(t.Context()); !errors.Is(err, ErrClosed) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBinaryProactive(t *testing.T) {
+	for _, tc := range []struct{ size, stop int }{{1, 1}, {3, 1}, {3, 2}, {3, 3}} {
+		var read, write []exchange
+		data := []byte{1, 2, 3}[:tc.size]
+		for i, b := range data[:tc.stop] {
+			sw := "9000"
+			if i+1 == tc.stop {
+				sw = "9110"
+			}
+			read = append(read, exchange{fmt.Sprintf("00B000%02X01", i), fmt.Sprintf("%02X%s", b, sw)})
+			write = append(write, exchange{fmt.Sprintf("00D600%02X01%02X", i, b), sw})
+		}
+		s := scripted(t, Options{ChunkSize: 1}, append(read, write...)...)
+		var status *apdu.StatusError
+		got, err := s.ReadBinary(t.Context(), 0, tc.size)
+		if !bytes.Equal(got, data[:tc.stop]) || !errors.As(err, &status) || status.SW != 0x9110 || status.SW.Length() != 16 {
+			t.Errorf("read %+v: %X %v", tc, got, err)
+		}
+		n, err := s.UpdateBinary(t.Context(), 0, data)
+		if n != tc.stop || !errors.As(err, &status) || status.SW != 0x9110 || status.SW.Length() != 16 {
+			t.Errorf("write %+v: %d %v", tc, n, err)
+		}
+	}
+}
+
+func TestContinuationWarningsStayManual(t *testing.T) {
+	for _, sw := range []string{"62F1", "62F2", "62F3"} {
+		s := scripted(t, Options{AutoGetResponse: true}, exchange{"00CB000000", "AA" + sw})
+		r, err := s.Transmit(t.Context(), apdu.Command{INS: 0xcb, Le: 256})
+		if err != nil || !bytes.Equal(r.Data, []byte{0xaa}) || fmt.Sprintf("%04X", uint16(r.SW)) != sw {
+			t.Fatal(r, err)
+		}
+	}
+}

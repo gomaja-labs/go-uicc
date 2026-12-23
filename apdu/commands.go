@@ -22,15 +22,17 @@ const (
 	INSTerminalResponse byte = 0x14
 )
 
+// UICC Lc and Le are single octets (ETSI TS 102 221 V18.4.0 §§10.1.4,
+// 10.1.6 and 12.1.1.2). Generic Command supports extended ISO lengths.
 func read(cla, ins, p1, p2 byte, le int) (Command, error) {
-	if le < 1 || le > MaxLe {
+	if le < 1 || le > 256 {
 		return Command{}, ErrLength
 	}
 	return Command{CLA: cla, INS: ins, P1: p1, P2: p2, Le: le}, nil
 }
 
 func update(ins, p1, p2 byte, data []byte) (Command, error) {
-	if len(data) == 0 || len(data) > MaxLc {
+	if len(data) == 0 || len(data) > 255 {
 		return Command{}, ErrLength
 	}
 	return Command{INS: ins, P1: p1, P2: p2, Data: bytes.Clone(data)}, nil
