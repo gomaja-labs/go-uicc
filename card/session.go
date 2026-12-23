@@ -84,6 +84,19 @@ func (s *Session) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, 
 		return apdu.Response{}, err
 	}
 	defer s.release()
+	return s.transmit(ctx, c)
+}
+
+// Reserve holds the session gate across all channels for the duration of fn.
+func (s *Session) Reserve(ctx context.Context, fn func(Transmitter) error) error {
+	if err := s.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.release()
+	return Exclusive(s.transmit, fn)
+}
+
+func (s *Session) transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
 	if n := apdu.Channel(c.CLA); n != 0 && s.channels[n] != nil {
 		return apdu.Response{}, apdu.ErrChannel
 	}
@@ -222,6 +235,19 @@ func (ch *Channel) Transmit(ctx context.Context, c apdu.Command) (apdu.Response,
 		return apdu.Response{}, err
 	}
 	defer ch.session.release()
+	return ch.transmit(ctx, c)
+}
+
+// Reserve holds the session gate and scopes fn's commands to this lease.
+func (ch *Channel) Reserve(ctx context.Context, fn func(Transmitter) error) error {
+	if err := ch.acquire(ctx); err != nil {
+		return err
+	}
+	defer ch.session.release()
+	return Exclusive(ch.transmit, fn)
+}
+
+func (ch *Channel) transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
 	if n := apdu.Channel(c.CLA); n != 0 && n != ch.number || c.INS == apdu.INSManageChannel {
 		return apdu.Response{}, apdu.ErrChannel
 	}

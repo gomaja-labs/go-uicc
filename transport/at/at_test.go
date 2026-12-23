@@ -318,3 +318,50 @@ func TestDuplicateSessionCleanupFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReservedModemAndChannel(t *testing.T) {
+	ctx := t.Context()
+	m := modem(t,
+		reply{"AT+CSIM=10,\"80F2000000\"", "+CSIM: 4,9000"},
+		reply{"AT+CCHO=\"A0000000871002\"", "37"},
+		reply{"AT+CGLA=37,10,\"80F2000000\"", "+CGLA: 4,9000"},
+		reply{"AT+CCHC=37", ""})
+	check := func(tx card.Transmitter) error {
+		for _, cmd := range []apdu.Command{apdu.OpenChannel(), {CLA: 1}} {
+			if _, err := tx.Transmit(ctx, cmd); !errors.Is(err, apdu.ErrChannel) {
+				t.Fatalf("command %+v returned %v", cmd, err)
+			}
+		}
+		_, err := tx.Transmit(ctx, apdu.Status())
+		return err
+	}
+	if err := m.Reserve(ctx, check); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := m.OpenChannel(ctx, aid.USIM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved card.Transmitter
+	err = ch.Reserve(ctx, func(tx card.Transmitter) error {
+		saved = tx
+		for _, p2 := range []byte{0, 0x80, 0x88} {
+			if _, err := tx.Transmit(ctx, apdu.Command{INS: 0x88, P2: p2}); !errors.Is(err, ErrCommand) {
+				t.Fatalf("GSM AUTHENTICATE P2 %02X returned %v", p2, err)
+			}
+		}
+		return card.Reserve(ctx, tx, check)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := saved.Transmit(ctx, apdu.Status()); !errors.Is(err, card.ErrReleased) {
+		t.Fatal(err)
+	}
+	if err := ch.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.Reserve(ctx, check); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}

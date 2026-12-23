@@ -16,11 +16,24 @@ procedures. The project makes no claim of card, modem or terminal certification.
 | [ATR](../card/atr.go) | [ISO/IEC 7816-3:2006][iso3] §8.2 and [Amd 1:2025][iso3a], [ETSI TS 102 221 V18.4.0][102221] §6.3.1 | Logical octets, TS, interface groups, protocols, historical bytes and conditional TCK. UICC service and capability bytes when present. |
 | [Addressing](../fs) and [FCP](../fcp) | [ETSI TS 102 221 V18.4.0][102221] §§8.2–8.6, 9.2, 9.5.2, 11.1.1.3–4 | MF `3F00`, active ADF `7FFF`, DF_TELECOM `7F10`, DF_GSM `7F20`. Template `62` with descriptor, FID or name, sizes, lifecycle, SFI, PIN status and security attributes. |
 | File commands | [ETSI TS 102 221 V18.4.0][102221] §§8.7, 10.1, 11.1.1–6, 11.1.17, 12.1.1 | SELECT by FID, path or application, STATUS, direct or SFI binary and record commands, MANAGE CHANNEL and GET RESPONSE. |
-| [Status](../apdu/status.go) and [session](../card/session.go) | [ETSI TS 102 221 V18.4.0][102221] §§7.4.2.1, 10.2.1, 12.1.1 and [3GPP TS 51.011 V4.15.0][151011] §9.4 for legacy SIM statuses | Success `9000`, proactive command pending `91xx`, ongoing data transfer `92xx`, busy `9300`, continuations `61xx`, length correction `6Cxx`, warnings `62xx` and `63xx`, command and parameter failures `69xx` and `6Axx`. Legacy `9Exx` and `9Fxx` are classified without automatic follow-up. |
+| [Status](../apdu/status.go) and [session](../card/session.go) | [ETSI TS 102 221 V18.4.0][102221] §§7.4.2.1, 10.2.1, 12.1.1 and [3GPP TS 51.011 V4.15.0][151011] §9.4 for legacy SIM statuses | Success `9000`, proactive command pending `91xx`, ongoing data transfer `92xx`, busy `9300`, continuations `61xx`, length correction `6Cxx`, warnings `62xx` and `63xx`, command and parameter failures `69xx` and `6Axx`. The session leaves legacy `9Exx` and `9Fxx` to the caller. |
+| [Reserve](../card/reserve.go) and [T0](../card/t0.go) | [ETSI TS 102 221 V18.4.0][102221] §§7.3.1.1.0–5, 11.1.7.1, 12.1.1.1 and annex C.1.7 | A physical-card reservation prevents intervening commands across channels. Short case 4 omits Le. Case 2 and GET RESPONSE allow one data-free `6Cxx` correction. Cases 2 and 4 follow `61xx` with plain GET RESPONSE on the same channel. |
+| [Proactive](../card/proactive.go) | [ETSI TS 102 221 V18.4.0][102221] §7.4.2.1 | Optionally report the FETCH length and restore `9000` for `91xx` after T=0 reassembly. FETCH and TERMINAL RESPONSE use the basic channel. |
 | [AT modem](../transport/at) | [3GPP TS 27.007 V19.6.0][127007] §§8.17–18, 8.43, 8.45–46 and [TS 31.102 V19.6.0][131102] table 7.1.2-1 | CSIM and CGLA lengths count hexadecimal characters. CRSM status octets are decimal. CCHO returns a session ID owned by the modem. CCHC retires the handle. CGLA excludes GSM-context authentication. |
 
 ### Encoding and session details
 
+* For a bare case 4 warning (`62xx`, `63xx`) or application status
+  (`9xxx` except `9000`), T0 requests data with Le=`00` and preserves the
+  original status. SEARCH RECORD `6282` skips this step. If the card rejects
+  that first GET RESPONSE before returning data and without announcing a
+  nonzero `6Cxx` length, the original status stands. After `61xx`, nonzero
+  `6Cxx`, or partial data, a failed GET RESPONSE yields `card.ErrResponse`
+  wrapping its `*apdu.StatusError`. Transport errors propagate. Local limits
+  are 65,536 bytes and 256 empty continuations.
+* Reservations cover callers sharing one session or modem. They cannot
+  exclude baseband traffic. A type embedding a reserving transport and
+  overriding `Transmit` must also override `Reserve` to retain that behavior.
 * TS 101 220 table 7.1 refers BER tag coding to ISO/IEC 8825-1:2021
   (ITU-T X.690). Tag numbers 0–30 use one octet. Higher numbers use
   base-128 digits with a nonzero first digit. [Erratum 1][x690err]
