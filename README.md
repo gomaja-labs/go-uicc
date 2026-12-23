@@ -168,10 +168,34 @@ Both follow-up options default to off.
   reads, GET RESPONSE and non-indicating STATUS. It skips SFI selection,
   relative records, SELECT, FETCH, channel management and updates.
 
-The session serializes an entire procedure, including continuations or
-chunks. Separate calls can interleave. Coordinate a multi-call selection
-sequence or use a dedicated logical channel. `OpenChannel` issues MANAGE
-CHANNEL. Use the resulting handle for commands and close it when finished.
+The session serializes each procedure, including continuations or chunks.
+For a sequence of separate calls, `card.Reserve(ctx, tx, fn)` holds the
+physical card across all channels sharing the session or AT modem. Inside
+`fn`, use only the supplied transmitter. Calling the original handle waits
+for release and can block until its context expires. Nested reservations on
+the supplied handle run immediately. After release, its `Transmit` returns
+`card.ErrReleased`. Over AT the baseband can still send its own card traffic.
+
+If `tx` lacks `card.Reserver`, the callback receives `tx` and the caller must
+serialize access. A wrapper that embeds `*card.Session` and overrides
+`Transmit` must also implement `Reserve` to apply the override to the reserved
+handle. Otherwise the inherited method bypasses the override.
+
+Use `card.T0(tx)` only for raw T=0 links that expose procedure statuses.
+Leave both session options off. The adapter reserves the card while it
+corrects lengths and retrieves data for short APDUs. A transport that
+already returns complete responses could receive a stray GET RESPONSE
+after a case 4 warning.
+
+For callers that require `9000`, `card.Proactive(tx, pending)` maps `91xx`
+to `9000`. The optional callback should only record the FETCH length
+(`00` means 256). When using both adapters, use
+`card.Proactive(card.T0(tx), pending)` so T=0 sees the original status.
+Send FETCH and TERMINAL RESPONSE on the basic channel after the reservation
+ends. Both adapters forward reservations.
+
+`OpenChannel` issues MANAGE CHANNEL. Use the resulting handle for commands
+and close it when finished.
 Raw `Session.Transmit` calls cannot use a leased channel. A handle cannot
 be reused after a successful close or a lost close response. Cancellation
 before transport dispatch leaves the handle open for another close. If the card or

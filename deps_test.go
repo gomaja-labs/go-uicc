@@ -33,7 +33,7 @@ var allowed = map[string][]string{
 	"ef/telecom":        {"ctlv", "ef", "fs", "internal/tlv"},
 	"cat":               {"aid", "apdu", "bertlv", "ctlv", "ef/usim", "fs"},
 	"card":              {"apdu"},
-	"transport/at":      {"aid", "apdu", "fs"},
+	"transport/at":      {"aid", "apdu", "card", "fs"},
 	"sim":               {"aid", "apdu", "bertlv", "cat", "fcp", "fs"},
 	"cmd/uicc":          {"aid", "apdu", "bertlv", "card", "cat", "ctlv", "ef", "ef/uicc", "ef/usim", "ef/isim", "ef/telecom", "fcp", "fs"},
 }

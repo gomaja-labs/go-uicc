@@ -10,6 +10,7 @@ import (
 
 	"github.com/gomaja-labs/go-uicc/aid"
 	"github.com/gomaja-labs/go-uicc/apdu"
+	"github.com/gomaja-labs/go-uicc/card"
 	"github.com/gomaja-labs/go-uicc/fs"
 )
 
@@ -74,14 +75,27 @@ func wire(c apdu.Command) ([]byte, error) {
 // Transmit uses +CSIM on the basic channel. OpenChannel is required
 // for logical channel access. No command is automatically repeated.
 func (m *Modem) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+	if err := m.acquire(ctx); err != nil {
+		return apdu.Response{}, err
+	}
+	defer m.release()
+	return m.transmit(ctx, c)
+}
+
+// Reserve holds the modem gate for fn. The baseband may still use the card.
+func (m *Modem) Reserve(ctx context.Context, fn func(card.Transmitter) error) error {
+	if err := m.acquire(ctx); err != nil {
+		return err
+	}
+	defer m.release()
+	return card.Exclusive(m.transmit, fn)
+}
+
+func (m *Modem) transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
 	b, err := wire(c)
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	if err = m.acquire(ctx); err != nil {
-		return apdu.Response{}, err
-	}
-	defer m.release()
 	line, err := m.link.Command(ctx, fmt.Sprintf("AT+CSIM=%d,\"%X\"", 2*len(b), b))
 	if err != nil {
 		return apdu.Response{}, err
@@ -145,9 +159,26 @@ func (c *Channel) acquire(ctx context.Context) error {
 }
 
 // Transmit uses +CGLA and requires a channel-neutral CLA (§8.45).
-// §8.43 prohibits GSM-context authentication. The context is encoded
-// in the low three bits of P2 (TS 31.102 V19.6.0 table 7.1.2-1).
 func (c *Channel) Transmit(ctx context.Context, cmd apdu.Command) (apdu.Response, error) {
+	if err := c.acquire(ctx); err != nil {
+		return apdu.Response{}, err
+	}
+	defer c.modem.release()
+	return c.transmit(ctx, cmd)
+}
+
+// Reserve holds the modem gate and routes fn's commands through this session.
+func (c *Channel) Reserve(ctx context.Context, fn func(card.Transmitter) error) error {
+	if err := c.acquire(ctx); err != nil {
+		return err
+	}
+	defer c.modem.release()
+	return card.Exclusive(c.transmit, fn)
+}
+
+func (c *Channel) transmit(ctx context.Context, cmd apdu.Command) (apdu.Response, error) {
+	// TS 27.007 §8.43 prohibits GSM-context authentication. The context is
+	// encoded in the low three bits of P2 (TS 31.102 V19.6.0 table 7.1.2-1).
 	if cmd.INS == 0x88 && cmd.P2&7 == 0 {
 		return apdu.Response{}, ErrCommand
 	}
@@ -155,10 +186,6 @@ func (c *Channel) Transmit(ctx context.Context, cmd apdu.Command) (apdu.Response
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	if err = c.acquire(ctx); err != nil {
-		return apdu.Response{}, err
-	}
-	defer c.modem.release()
 	line, err := c.modem.link.Command(ctx, fmt.Sprintf("AT+CGLA=%d,%d,\"%X\"", c.id, 2*len(b), b))
 	if err != nil {
 		return apdu.Response{}, err
