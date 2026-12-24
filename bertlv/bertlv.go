@@ -203,6 +203,11 @@ func (l *Limits) sequence(b []byte, depth int, indefinite, padded bool) ([]TLV, 
 		if indefinite && i > l.MaxValueLength {
 			return nil, 0, ErrLimit
 		}
+		// Small siblings are common in file control templates. Bound the
+		// estimate even when the remaining input is one large value.
+		if out == nil && i < len(b) && !indefinite && !padded {
+			out = make([]TLV, 0, 1+min(7, l.MaxElements, (len(b)-i)/3))
+		}
 		out = append(out, item)
 	}
 	if indefinite {

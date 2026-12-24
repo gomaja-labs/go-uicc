@@ -292,6 +292,7 @@ func TestContinuationOwnership(t *testing.T) {
 	if !bytes.Equal(first, []byte{0x42}) {
 		t.Fatal(first)
 	}
+	clear(first[:cap(first)])
 	for _, sw := range []apdu.StatusWord{0x6100, 0x6101, 0x9110} {
 		get, err := apdu.GetResponse(256)
 		must(t, err)

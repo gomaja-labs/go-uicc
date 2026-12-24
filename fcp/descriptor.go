@@ -137,7 +137,8 @@ func (t Template) ARR() (Reference, error) {
 		return Reference{}, ErrSecurity
 	}
 	r := Reference{FID: fs.FID(binary.BigEndian.Uint16(b))}
-	if !r.FID.Valid() {
+	// TS 102 221 V18.4.0 §§8.3, 9.2.7 require an EF, never MF or the active ADF.
+	if !r.FID.Valid() || r.FID == fs.MF || r.FID == fs.ADF {
 		return Reference{}, ErrSecurity
 	}
 	if len(b) == 3 {
@@ -259,6 +260,7 @@ func (t Template) PINs() ([]PIN, error) {
 		return nil, ErrTemplate
 	}
 	bitmap := fields[0].Value
+	var seen [256]bool
 	var pins []PIN
 	for fields = fields[1:]; len(fields) > 0; fields = fields[1:] {
 		index := len(pins)
@@ -280,6 +282,12 @@ func (t Template) PINs() ([]PIN, error) {
 			return nil, ErrTemplate
 		}
 		p.Reference = fields[0].Value[0]
+		// TS 102 221 V18.4.0 table 9.3 and §§3.4, 11.1.1.4.10. Each
+		// reference identifies a different PIN; RFU codes are not rejected.
+		if seen[p.Reference] || p.Reference&0x7f == 0 {
+			return nil, ErrTemplate
+		}
+		seen[p.Reference] = true
 		if p.Reference == 0x11 && !hasUsage {
 			return nil, ErrTemplate
 		}

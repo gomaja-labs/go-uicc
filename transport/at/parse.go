@@ -1,6 +1,7 @@
 package at
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"strconv"
@@ -59,7 +60,10 @@ func parseAPDU(line, prefix string) (apdu.Response, error) {
 	if err != nil {
 		return apdu.Response{}, ErrResponse
 	}
-	return apdu.ParseResponse(b)
+	// DecodeString already owns the bytes. Exclude SW1/SW2 from the
+	// capacity too, so extending Data cannot expose the trailer.
+	end := len(b) - 2
+	return apdu.Response{Data: b[:end:end], SW: apdu.StatusWord(binary.BigEndian.Uint16(b[end:]))}, nil
 }
 
 // ParseCSIM validates the hexadecimal character count and both status

@@ -79,7 +79,12 @@ func (c Command) MarshalBinary() ([]byte, error) {
 	if c.Case() == "" {
 		return nil, ErrLength
 	}
-	b := make([]byte, 0, len(c.Data)+9)
+	// Case 4 needs at most six header/length octets in short form.
+	overhead := 6
+	if c.extended() {
+		overhead = 9
+	}
+	b := make([]byte, 0, len(c.Data)+overhead)
 	b = append(b, c.CLA, c.INS, c.P1, c.P2)
 	ext := c.extended()
 	if ext {
@@ -174,11 +179,14 @@ func (r Response) MarshalBinary() ([]byte, error) {
 	if len(r.Data) > MaxLe {
 		return nil, ErrLength
 	}
-	return binary.BigEndian.AppendUint16(bytes.Clone(r.Data), uint16(r.SW)), nil
+	b := make([]byte, len(r.Data)+2)
+	copy(b, r.Data)
+	binary.BigEndian.PutUint16(b[len(r.Data):], uint16(r.SW))
+	return b, nil
 }
 
 // Channel decodes the first and further class-byte codings (ISO/IEC
-// 7816-4:2020 §5.4 and TS 102 221 V18.4.0 tables 10.3 and 10.4a).
+// 7816-4:2020 §5.4.1 and TS 102 221 V18.4.0 tables 10.3 and 10.4a).
 func Channel(cla byte) int {
 	if cla&0x40 == 0 {
 		return int(cla & 3)

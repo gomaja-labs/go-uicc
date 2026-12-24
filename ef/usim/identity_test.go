@@ -246,3 +246,20 @@ func TestUSTPadding(t *testing.T) {
 		}
 	}
 }
+
+func TestESTPadding(t *testing.T) {
+	for _, raw := range [][]byte{{8}, {7, 1}} {
+		v, err := ParseEST(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpl := fcp.Template{FID: fs.EFEST, FileDescriptor: fcp.FileDescriptor{Structure: fcp.Transparent}, FileSize: len(raw)}
+		if b, err := ef.MarshalFor(v, tpl); err != nil || !slices.Equal(b, raw) {
+			t.Fatal(b, err)
+		}
+		tpl.FileSize++
+		if _, err := ef.MarshalFor(v, tpl); !errors.Is(err, ef.ErrInvalid) {
+			t.Errorf("extended invalid EST %X: %v", raw, err)
+		}
+	}
+}

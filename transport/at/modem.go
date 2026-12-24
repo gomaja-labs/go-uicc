@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 
 	"github.com/gomaja-labs/go-uicc/aid"
 	"github.com/gomaja-labs/go-uicc/apdu"
@@ -72,6 +74,29 @@ func wire(c apdu.Command) ([]byte, error) {
 	return c.MarshalBinary()
 }
 
+// TS 27.007 V19.6.0 §§8.17, 8.43 count hex characters, excluding quotes.
+// Positive IDs belong to CGLA. Write directly into the final command string.
+func apduLine(id int, b []byte) string {
+	const hex = "0123456789ABCDEF"
+	var line strings.Builder
+	line.Grow(32 + 2*len(b))
+	if id == 0 {
+		line.WriteString("AT+CSIM=")
+	} else {
+		line.WriteString("AT+CGLA=")
+		line.WriteString(strconv.Itoa(id))
+		line.WriteByte(',')
+	}
+	line.WriteString(strconv.Itoa(2 * len(b)))
+	line.WriteString(",\"")
+	for _, v := range b {
+		line.WriteByte(hex[v>>4])
+		line.WriteByte(hex[v&15])
+	}
+	line.WriteByte('"')
+	return line.String()
+}
+
 // Transmit uses +CSIM on the basic channel. OpenChannel is required
 // for logical channel access. No command is automatically repeated.
 func (m *Modem) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
@@ -96,7 +121,7 @@ func (m *Modem) transmit(ctx context.Context, c apdu.Command) (apdu.Response, er
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	line, err := m.link.Command(ctx, fmt.Sprintf("AT+CSIM=%d,\"%X\"", 2*len(b), b))
+	line, err := m.link.Command(ctx, apduLine(0, b))
 	if err != nil {
 		return apdu.Response{}, err
 	}
@@ -186,7 +211,7 @@ func (c *Channel) transmit(ctx context.Context, cmd apdu.Command) (apdu.Response
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	line, err := c.modem.link.Command(ctx, fmt.Sprintf("AT+CGLA=%d,%d,\"%X\"", c.id, 2*len(b), b))
+	line, err := c.modem.link.Command(ctx, apduLine(c.id, b))
 	if err != nil {
 		return apdu.Response{}, err
 	}
@@ -231,7 +256,21 @@ type Restricted struct {
 }
 
 func (r Restricted) command() (string, error) {
-	hasParams := r.P1 != 0 || r.P2 != 0 || r.P3 != 0 || len(r.Path) != 0
+	// TS 27.007 V19.6.0 §8.18 shows the path without MF (7F205F70), but
+	// modems reject that form with +CME ERROR: 23. Always send MF first.
+	path := r.Path
+	if len(path) != 0 {
+		if !path.Valid() {
+			return "", ErrCommand
+		}
+		if path[0] != fs.MF {
+			path = append(fs.Path{fs.MF}, path...)
+		}
+		if len(path) > 127 {
+			return "", ErrCommand
+		}
+	}
+	hasParams := r.P1 != 0 || r.P2 != 0 || r.P3 != 0 || len(path) != 0
 	if r.INS == apdu.INSStatus && r.File == 0 && !hasParams && len(r.Data) == 0 {
 		return "AT+CRSM=242", nil
 	}
@@ -255,26 +294,10 @@ func (r Restricted) command() (string, error) {
 		return "", ErrCommand
 	}
 	s += fmt.Sprintf(",%d,%d,%d", r.P1, r.P2, r.P3)
-	path := r.Path
-	if len(path) > 0 {
-		for _, id := range path[1:] {
-			if id == fs.MF {
-				return "", ErrCommand
-			}
-		}
-		if path[0] != fs.MF {
-			prefixed := make(fs.Path, 0, len(path)+1)
-			prefixed = append(prefixed, fs.MF)
-			path = append(prefixed, path...)
-		}
-	}
 	if len(r.Data) > 0 || len(path) > 0 {
 		s += fmt.Sprintf(",\"%X\"", r.Data)
 	}
 	if len(path) > 0 {
-		if len(path) > 127 {
-			return "", ErrCommand
-		}
 		b, err := path.MarshalBinary()
 		if err != nil {
 			return "", err

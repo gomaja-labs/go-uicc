@@ -22,6 +22,9 @@ type Reserver interface {
 // Reserve holds the card for fn if tx supports reservations. Otherwise it
 // calls fn with tx and the caller is responsible for exclusive access.
 func Reserve(ctx context.Context, tx Transmitter, fn func(Transmitter) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r, ok := tx.(Reserver); ok {
 		return r.Reserve(ctx, fn)
 	}
@@ -48,10 +51,22 @@ func (h *held) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, err
 	if h.send == nil {
 		return apdu.Response{}, ErrReleased
 	}
+	if err := ctx.Err(); err != nil {
+		return apdu.Response{}, err
+	}
 	return h.send(ctx, c)
 }
 
-func (h *held) Reserve(_ context.Context, fn func(Transmitter) error) error {
+func (h *held) Reserve(ctx context.Context, fn func(Transmitter) error) error {
+	h.mu.Lock()
+	released := h.send == nil
+	h.mu.Unlock()
+	if released {
+		return ErrReleased
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return fn(h)
 }
 

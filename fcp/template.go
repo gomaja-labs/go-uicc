@@ -61,6 +61,11 @@ func (t Template) ContentSize() (int, error) {
 }
 
 func size(v []byte) (int, error) {
+	// TS 102 221 V18.4.0 §§11.1.1.4.1–2 specify a minimum width.
+	// Leading zeros do not increase the value or the local integer limit.
+	for len(v) > 4 && v[0] == 0 {
+		v = v[1:]
+	}
 	if len(v) < 2 || len(v) > 4 {
 		return 0, fs.ErrSize
 	}
@@ -111,9 +116,16 @@ func position(tag bertlv.Tag) int {
 	}
 }
 
+// TS 102 221 V18.4.0 §11.1.1.3.0 permits one or two length octets
+// after tag 62. The longest definite length in that space is 81 FF.
+const maxFCPValue = 255
+
 // Parse decodes a complete UICC template, rejecting missing mandatory
 // objects, duplicate standard fields and inconsistent record geometry.
 func Parse(b []byte) (Template, error) {
+	if len(b) > maxFCPValue+3 {
+		return Template{}, ErrTemplate
+	}
 	obj, err := bertlv.ParseOne(b)
 	if err != nil {
 		return Template{}, fmt.Errorf("fcp: %w", err)
@@ -148,7 +160,10 @@ func Parse(b []byte) (Template, error) {
 			}
 			t.DFName = v
 		case 0xA5:
-			t.Proprietary = append([]bertlv.TLV{}, o.Children...)
+			t.Proprietary = o.Children
+			if t.Proprietary == nil {
+				t.Proprietary = []bertlv.TLV{}
+			}
 		case 0x8A:
 			if len(v) != 1 {
 				return Template{}, ErrTemplate
@@ -190,12 +205,32 @@ func Parse(b []byte) (Template, error) {
 	return t, nil
 }
 
-// ETSI TS 102 221 V18.4.0 §11.1.1.4.6 C1, C4–C7 and §§11.1.1.4.6.1,
-// .4–.8. The file details and supported commands fields may grow.
+// ETSI TS 102 221 V18.4.0 §11.1.1.4.6.0 C1–C9 and §§11.1.1.4.6.1–12.
+// Repeated objects form one group per tag, including private extensions.
 func (t Template) validProprietary() bool {
 	var memory, details, reserved, commands bool
+	seen := make(map[bertlv.Tag]bool)
+	var previous bertlv.Tag
+	adf := t.Structure == DF && t.FID != fs.MF && len(t.DFName) > 0
 	for _, o := range t.Proprietary {
+		if o.Tag != previous && seen[o.Tag] {
+			return false
+		}
+		seen[o.Tag] = true
+		previous = o.Tag
 		switch o.Tag {
+		case 0x80:
+			if len(o.Value) != 1 {
+				return false
+			}
+		case 0x81:
+			if !adf || len(o.Value) != 3 {
+				return false
+			}
+		case 0x82:
+			if !adf || len(o.Value) != 1 || o.Value[0] < 0x0A {
+				return false
+			}
 		case 0x83:
 			if t.Structure != DF && t.Structure != BERTLV || len(o.Value) < 2 {
 				return false
@@ -218,6 +253,10 @@ func (t Template) validProprietary() bool {
 				return false
 			}
 			commands = true
+		case 0x88, 0x89, 0x8A, 0x8B:
+			if t.FID != fs.MF || len(o.Value) != 1 || o.Tag == 0x89 && o.Value[0] != 1 {
+				return false
+			}
 		}
 	}
 	switch {
@@ -248,7 +287,7 @@ func (t Template) Validate() error {
 		if _, err := t.PINs(); err != nil {
 			return err
 		}
-		if !t.FID.Valid() && (t.FID != 0 || len(t.DFName) == 0) {
+		if (t.FID == fs.ADF && len(t.DFName) == 0) || !t.FID.Valid() && (t.FID != 0 || len(t.DFName) == 0) {
 			return ErrTemplate
 		}
 	} else {
@@ -282,7 +321,9 @@ func (t Template) MarshalBinary() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	children := []bertlv.TLV{{Tag: 0x82, Value: d}}
+	// At most ten standard slots precede the extension objects.
+	children := make([]bertlv.TLV, 0, 10)
+	children = append(children, bertlv.TLV{Tag: 0x82, Value: d})
 	add := func(tag bertlv.Tag, b []byte) { children = append(children, bertlv.TLV{Tag: tag, Value: b}) }
 	if t.FID != 0 {
 		add(0x83, binary.BigEndian.AppendUint16(nil, uint16(t.FID)))
@@ -308,5 +349,6 @@ func (t Template) MarshalBinary() ([]byte, error) {
 	} else if t.SFI != 0 {
 		add(0x88, []byte{byte(t.SFI) << 3})
 	}
-	return (bertlv.TLV{Tag: 0x62, Children: append(children, t.Extra...)}).MarshalBinary()
+	root := bertlv.TLV{Tag: 0x62, Children: append(children, t.Extra...)}
+	return bertlv.MarshalWithLimits([]bertlv.TLV{root}, bertlv.Limits{MaxValueLength: maxFCPValue, MaxTotalBytes: maxFCPValue + 3})
 }

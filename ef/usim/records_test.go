@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gomaja-labs/go-uicc/ef"
+	"github.com/gomaja-labs/go-uicc/fcp"
 	"github.com/gomaja-labs/go-uicc/fs"
 	"github.com/gomaja-labs/go-uicc/internal/eftest"
 	"github.com/gomaja-labs/go-uicc/internal/testutil"
@@ -143,4 +144,49 @@ func TestSMSPAlphanumericNPI(t *testing.T) {
 			t.Errorf("changed destination with %02X", raw[2])
 		}
 	}
+}
+
+func TestMSISDNUnusedReference(t *testing.T) {
+	unused := byte(0xff)
+	for _, v := range []MSISDN{{Capability: &unused}, {Extension: &unused}} {
+		if _, err := v.MarshalBinary(); err == nil {
+			t.Error("explicit reference silently decoded as absent")
+		}
+	}
+}
+
+func FuzzPhoneRecordPadding(f *testing.F) {
+	f.Add(testutil.Hex(msisdn), false, byte(8))
+	f.Add(testutil.Hex(smsp), true, byte(1))
+	f.Add(bytes.Repeat([]byte{0xff}, 14), false, byte(241))
+	f.Fuzz(func(t *testing.T, raw []byte, sms bool, extra byte) {
+		if len(raw) > 255 {
+			return
+		}
+		in := bytes.Clone(raw)
+		width := 14
+		var file ef.File
+		var err error
+		if sms {
+			width = 28
+			file, err = ParseSMSP(in)
+		} else {
+			file, err = ParseMSISDN(in)
+		}
+		if err != nil {
+			return
+		}
+		clear(in)
+		n := min(255, len(raw)+int(extra))
+		tpl := fcp.Template{FileDescriptor: fcp.FileDescriptor{Structure: fcp.LinearFixed, RecordCount: 1, RecordLength: n}, FID: file.Format().FID, FileSize: n}
+		b, err := ef.MarshalFor(file, tpl)
+		if err != nil || !bytes.Equal(b[n-width:], raw[len(raw)-width:]) || !ef.AllFF(b[len(raw)-width:n-width]) {
+			t.Fatal("tail or filler changed", err)
+		}
+		clear(b)
+		again, err := file.MarshalBinary()
+		if err != nil || !bytes.Equal(again[len(raw)-width:], raw[len(raw)-width:]) {
+			t.Fatal("record aliases input or output", err)
+		}
+	})
 }

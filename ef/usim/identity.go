@@ -44,7 +44,14 @@ func (v IMSI) MarshalBinary() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.Pad(append([]byte{byte(len(d))}, d...), 9, 255)
+	// TS 31.102 V19.6.0 §4.2.2 fills all unused nibbles with F.
+	b := make([]byte, 9)
+	b[0] = byte(len(d))
+	copy(b[1:], d)
+	for i := 1 + len(d); i < len(b); i++ {
+		b[i] = 0xff
+	}
+	return b, nil
 }
 
 // HomePLMN uses EF_AD to avoid guessing the MNC length.
@@ -267,6 +274,18 @@ func (v EST) MarshalBinary() ([]byte, error) {
 		return nil, err
 	}
 	return v.Services.MarshalBinary()
+}
+
+// MarshalSize permits an unchanged received EST to round-trip, but any
+// resized table must have zero unused bits (TS 31.102 V19.6.0 §4.2.47).
+func (v EST) MarshalSize(n int) ([]byte, error) {
+	if n == len(v.Services) {
+		return v.MarshalBinary()
+	}
+	if err := v.Validate(); err != nil {
+		return nil, err
+	}
+	return fs.Pad(v.Services, n, 0)
 }
 
 // HPPLMN is the encoded search period (§4.2.6 and TS 23.122

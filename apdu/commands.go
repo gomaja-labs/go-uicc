@@ -74,6 +74,10 @@ func SelectPath(p fs.Path) (Command, error) {
 	if p[0] == fs.MF {
 		p = p[1:]
 	}
+	// TS 102 221 V18.4.0 §§10.1.4, 11.1.1.2 use short Lc for SELECT.
+	if len(p) > 255/2 {
+		return Command{}, ErrLength
+	}
 	b, err := p.MarshalBinary()
 	if err != nil {
 		return Command{}, err

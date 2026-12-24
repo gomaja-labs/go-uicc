@@ -189,3 +189,95 @@ func TestT0ReservesBothChannels(t *testing.T) {
 		}
 	})
 }
+
+// A second client of the physical link must not interleave with a session
+// procedure (ETSI TS 102 221 V18.4.0 §§7.3.1.1.5, 12.1.1.1).
+func TestSessionReservesLink(t *testing.T) {
+	for _, mode := range []string{"explicit", "lease", "continuation", "correction"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				done := make(chan error, 1)
+				physical := NewSession(funcLink(func(_ context.Context, c apdu.Command) (apdu.Response, error) {
+					if c.INS == apdu.INSManageChannel {
+						return apdu.Response{Data: []byte{4}, SW: apdu.SWSuccess}, nil
+					}
+					if c.INS == apdu.INSReadBinary && c.Le == 1 {
+						if mode == "continuation" {
+							return apdu.Response{SW: 0x6102}, nil
+						}
+						if mode == "correction" {
+							return apdu.Response{SW: 0x6C02}, nil
+						}
+					}
+					return apdu.Response{SW: apdu.SWSuccess}, nil
+				}), Options{})
+				probe := func() {
+					go func() { _, err := physical.Transmit(ctx, apdu.Status()); done <- err }()
+					synctest.Wait()
+					select {
+					case err := <-done:
+						t.Fatalf("physical card available during %s: %v", mode, err)
+					default:
+					}
+				}
+				link := observeResponse{physical, func(r apdu.Response) {
+					if r.SW == 0x6102 || r.SW == 0x6C02 {
+						probe()
+					}
+				}}
+				s := NewSession(link, Options{AutoGetResponse: true, RetryReadOnly: true})
+				var tx Transmitter = s
+				if mode == "lease" {
+					ch, err := s.OpenChannel(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					tx = ch
+				}
+				if mode == "explicit" || mode == "lease" {
+					err := Reserve(ctx, tx, func(held Transmitter) error {
+						probe()
+						_, err := held.Transmit(ctx, apdu.Status())
+						return err
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					cmd, _ := apdu.ReadBinary(0, 1)
+					if r, err := s.Transmit(ctx, cmd); err != nil || r.SW != apdu.SWSuccess {
+						t.Fatal(r, err)
+					}
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestExpiredAndCancelledReservation(t *testing.T) {
+	var saved Transmitter
+	if err := Exclusive(func(context.Context, apdu.Command) (apdu.Response, error) {
+		t.Fatal("cancelled send reached transport")
+		return apdu.Response{}, nil
+	}, func(tx Transmitter) error {
+		saved = tx
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := tx.Transmit(ctx, apdu.Status()); !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+		if err := Reserve(ctx, tx, func(Transmitter) error { t.Error("cancelled callback"); return nil }); !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reserve(t.Context(), saved, func(Transmitter) error { t.Error("expired callback"); return nil }); !errors.Is(err, ErrReleased) {
+		t.Error(err)
+	}
+}
