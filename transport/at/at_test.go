@@ -365,3 +365,55 @@ func TestReservedModemAndChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRestrictedPathFromMF(t *testing.T) {
+	for _, tc := range []struct {
+		path fs.Path
+		want string
+	}{
+		{fs.Path{fs.MF}, "AT+CRSM=176,12258,0,0,10,\"\",\"3F00\""},
+		{fs.Path{fs.DFGSM, 0x5F70}, "AT+CRSM=176,12258,0,0,10,\"\",\"3F007F205F70\""},
+		{fs.Path{fs.MF, fs.ADF, fs.DF5GS}, "AT+CRSM=176,12258,0,0,10,\"\",\"3F007FFF5FC0\""},
+	} {
+		r := Restricted{INS: apdu.INSReadBinary, File: fs.EFICCID, P3: 10, Path: tc.path}
+		if got, err := r.command(); err != nil || got != tc.want {
+			t.Errorf("%v: %q, %v", tc.path, got, err)
+		}
+	}
+}
+
+// TS 27.007 §§8.17, 8.18 and 8.43 carry the same status in different forms.
+func FuzzModemResponses(f *testing.F) {
+	f.Add([]byte{0xab, 0xcd}, uint16(0x9100), true)
+	f.Add([]byte{}, uint16(0x6c02), false)
+	f.Fuzz(func(t *testing.T, data []byte, sw uint16, quoted bool) {
+		if len(data) > apdu.MaxLe {
+			return
+		}
+		hex := fmt.Sprintf("%X%04X", data, sw)
+		count := len(hex)
+		if quoted {
+			hex = "\"" + hex + "\""
+		}
+		for _, prefix := range []string{"+CSIM:", "+CGLA:"} {
+			parse := ParseCSIM
+			if prefix == "+CGLA:" {
+				parse = ParseCGLA
+			}
+			line := fmt.Sprintf("%s %d,%s", prefix, count, hex)
+			r, err := parse(line)
+			if err != nil || r.SW != apdu.StatusWord(sw) || !bytes.Equal(r.Data, data) {
+				t.Fatal(prefix, err)
+			}
+			for _, bad := range []string{line[:len(line)-1], line + "\"", line + "\r\nOK", fmt.Sprintf("%s%d,%s", prefix, count+2, hex)} {
+				if _, err := parse(bad); err == nil {
+					t.Fatal("accepted malformed result", prefix)
+				}
+			}
+		}
+		r, err := ParseCRSM(fmt.Sprintf("+CRSM: %d,%d,\"%X\"", sw>>8, byte(sw), data))
+		if err != nil || r.SW != apdu.StatusWord(sw) || !bytes.Equal(r.Data, data) {
+			t.Fatal("CRSM", err)
+		}
+	})
+}

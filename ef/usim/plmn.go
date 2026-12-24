@@ -34,11 +34,16 @@ func parseNetwork(b []byte, wildcard bool) (PLMN, error) {
 		}
 		d[i] = "0123456789ABCD"[v]
 	}
-	return PLMN{string(d[:3]), string(d[3:n])}, nil
+	digits := string(d[:n])
+	return PLMN{digits[:3], digits[3:]}, nil
 }
 
 func (p PLMN) MarshalBinary() ([]byte, error) { return p.encode(false) }
 func (p PLMN) encode(wildcard bool) ([]byte, error) {
+	return p.appendTo(nil, wildcard)
+}
+
+func (p PLMN) appendTo(dst []byte, wildcard bool) ([]byte, error) {
 	if len(p.MCC) != 3 || len(p.MNC) < 2 || len(p.MNC) > 3 {
 		return nil, ef.ErrInvalid
 	}
@@ -54,7 +59,7 @@ func (p PLMN) encode(wildcard bool) ([]byte, error) {
 			return nil, ef.ErrInvalid
 		}
 	}
-	return []byte{d[0] | d[1]<<4, d[2] | d[5]<<4, d[3] | d[4]<<4}, nil
+	return append(dst, d[0]|d[1]<<4, d[2]|d[5]<<4, d[3]|d[4]<<4), nil
 }
 
 // AccessTechnology is the two-octet mask in TS 31.102 V19.6.0 §4.2.5.
@@ -132,11 +137,11 @@ func MarshalAccessList(entries []PLMNwAcT) ([]byte, error) {
 	}
 	b := make([]byte, 0, len(entries)*5)
 	for _, x := range entries {
-		p, err := x.PLMN.MarshalBinary()
+		var err error
+		b, err = x.PLMN.appendTo(b, false)
 		if err != nil {
 			return nil, err
 		}
-		b = append(b, p...)
 		b = binary.BigEndian.AppendUint16(b, uint16(x.AcT))
 	}
 	return b, nil
@@ -153,6 +158,7 @@ func (l *layout) scan(b []byte, width int, visit func(PLMN, AccessTechnology)) e
 	if len(b)%width != 0 || len(b) > fs.MaxFileSize {
 		return fs.ErrSize
 	}
+	count := 0
 	for i := 0; i < len(b); i += width {
 		var mask uint16
 		if width == 5 {
@@ -171,7 +177,17 @@ func (l *layout) scan(b []byte, width int, visit func(PLMN, AccessTechnology)) e
 		if err != nil {
 			return err
 		}
-		l.positions = append(l.positions, i)
+		// Dense prefixes and trailing empty slots need no position table.
+		if i != count*width {
+			if l.positions == nil {
+				l.positions = make([]int, count, count+1)
+				for j := range l.positions {
+					l.positions[j] = j * width
+				}
+			}
+			l.positions = append(l.positions, i)
+		}
+		count++
 		visit(p, AccessTechnology(mask))
 	}
 	return nil
@@ -245,13 +261,13 @@ func (v PLMNList) MarshalBinary() ([]byte, error) {
 	if len(v.Entries) > fs.MaxFileSize/3 {
 		return nil, fs.ErrSize
 	}
-	var b []byte
+	b := make([]byte, 0, len(v.Entries)*3)
 	for _, p := range v.Entries {
-		raw, err := p.MarshalBinary()
+		var err error
+		b, err = p.appendTo(b, false)
 		if err != nil {
 			return nil, err
 		}
-		b = append(b, raw...)
 	}
 	return v.layout.render(b, 3, v.Size, minimum)
 }

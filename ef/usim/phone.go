@@ -1,7 +1,6 @@
 package usim
 
 import (
-	"bytes"
 	"strings"
 
 	"github.com/gomaja-labs/go-uicc/ef"
@@ -50,12 +49,13 @@ func parseAddress(b []byte, tp bool) (*Address, error) {
 	return &Address{b[1], s}, nil
 }
 
-func (a *Address) encode(tp bool) ([]byte, error) {
+// put writes an address into its twelve-byte, FF-filled record field.
+func (a *Address) put(dst []byte, tp bool) error {
 	if a == nil {
-		return bytes.Repeat([]byte{255}, 12), nil
+		return nil
 	}
 	if a.TONNPI&128 == 0 || a.Value == "" {
-		return nil, ef.ErrInvalid
+		return ef.ErrInvalid
 	}
 	var b []byte
 	var err error
@@ -72,9 +72,11 @@ func (a *Address) encode(tp bool) ([]byte, error) {
 		}
 	}
 	if err != nil || len(b) > 10 {
-		return nil, ef.ErrInvalid
+		return ef.ErrInvalid
 	}
-	return fs.Pad(append([]byte{byte(length), a.TONNPI}, b...), 12, 0xff)
+	dst[0], dst[1] = byte(length), a.TONNPI
+	copy(dst[2:], b)
+	return nil
 }
 
 // MSISDN is one EF_MSISDN record (TS 31.102 V19.6.0 §4.2.26).
@@ -110,7 +112,7 @@ func ParseMSISDN(b []byte) (MSISDN, error) {
 		case 0xff:
 			continue
 		default:
-			*dst = &id
+			*dst = new(id)
 		}
 	}
 	if !ef.AllFF(tail[:12]) {
@@ -122,22 +124,18 @@ func ParseMSISDN(b []byte) (MSISDN, error) {
 	return v, nil
 }
 
-func alphaRecord(alpha ef.Alpha, tail []byte, n int) ([]byte, error) {
+func alphaRecord(alpha ef.Alpha, width, n int) ([]byte, error) {
 	b, err := alpha.MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
 	if n == 0 {
-		n = len(b) + len(tail)
+		n = len(b) + width
 	}
-	if n > 255 || n < len(tail) {
+	if n > 255 || n < width+len(b) {
 		return nil, fs.ErrSize
 	}
-	b, err = fs.Pad(b, n-len(tail), 0xff)
-	if err != nil {
-		return nil, err
-	}
-	return append(b, tail...), nil
+	return fs.Pad(b, n, 0xff)
 }
 
 func (v MSISDN) MarshalBinary() ([]byte, error) { return v.MarshalSize(v.Size) }
@@ -148,21 +146,25 @@ func (v MSISDN) MarshalSize(n int) ([]byte, error) {
 	if v.Number != nil && strings.Contains(v.Number.Value, "c") {
 		return nil, ef.ErrInvalid
 	}
-	tail, err := v.Number.encode(false)
+	record, err := alphaRecord(v.Alpha, 14, n)
 	if err != nil {
 		return nil, err
 	}
-	for _, ref := range []*byte{v.Capability, v.Extension} {
-		id := byte(0xff)
+	tail := record[len(record)-14:]
+	if err := v.Number.put(tail[:12], false); err != nil {
+		return nil, err
+	}
+	// TS 31.102 V19.6.0 §§4.2.26, 4.4.2.3. Only nil denotes an
+	// unused FF reference. An explicit reference must name a record.
+	for i, ref := range []*byte{v.Capability, v.Extension} {
 		if ref != nil {
-			if *ref == 0 {
+			if *ref == 0 || *ref == 0xff {
 				return nil, ef.ErrInvalid
 			}
-			id = *ref
+			tail[12+i] = *ref
 		}
-		tail = append(tail, id)
 	}
-	return alphaRecord(v.Alpha, tail, n)
+	return record, nil
 }
 
 // SMSP is one short message service parameter record (§4.2.27).
@@ -217,7 +219,7 @@ func ParseSMSP(b []byte) (SMSP, error) {
 	for i, dst := range []**byte{&v.PID, &v.DCS, &v.Validity} {
 		octet := tail[25+i]
 		if tail[0]&(4<<i) == 0 {
-			*dst = &octet
+			*dst = new(octet)
 		} else if octet != 0xff {
 			return SMSP{}, ef.ErrInvalid
 		}
@@ -233,17 +235,19 @@ func (v SMSP) MarshalSize(n int) ([]byte, error) {
 	if a := v.Destination; a.reservedTPPlan() && *a != v.receivedDestination {
 		return nil, ef.ErrInvalid
 	}
-	tail := bytes.Repeat([]byte{255}, 28)
+	record, err := alphaRecord(v.Alpha, 28, n)
+	if err != nil {
+		return nil, err
+	}
+	tail := record[len(record)-28:]
 	for i, a := range []*Address{v.Destination, v.ServiceCentre} {
 		if a == nil {
 			continue
 		}
-		raw, err := a.encode(i == 0)
-		if err != nil {
+		if err := a.put(tail[1+i*12:13+i*12], i == 0); err != nil {
 			return nil, err
 		}
 		tail[0] &^= 1 << i
-		copy(tail[1+i*12:], raw)
 	}
 	for i, x := range []*byte{v.PID, v.DCS, v.Validity} {
 		if x != nil {
@@ -251,5 +255,5 @@ func (v SMSP) MarshalSize(n int) ([]byte, error) {
 			tail[25+i] = *x
 		}
 	}
-	return alphaRecord(v.Alpha, tail, n)
+	return record, nil
 }

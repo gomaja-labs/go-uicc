@@ -32,22 +32,23 @@ func DecodeBCD(b []byte, dial bool) (string, error) {
 		return "", fs.ErrSize
 	}
 	chars := alphabet(dial)
-	var out strings.Builder
+	var stack [64]byte
+	out := stack[:0]
 	for i, v := range b {
 		lo, hi := int(v&15), int(v>>4)
 		if lo >= len(chars) {
 			return "", ErrInvalid
 		}
-		out.WriteByte(chars[lo])
+		out = append(out, chars[lo])
 		if hi == 15 && i == len(b)-1 {
 			break
 		}
 		if hi >= len(chars) {
 			return "", ErrInvalid
 		}
-		out.WriteByte(chars[hi])
+		out = append(out, chars[hi])
 	}
-	return out.String(), nil
+	return string(out), nil
 }
 
 // EncodeBCD packs low nibble first and appends a single F nibble for an odd

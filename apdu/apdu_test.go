@@ -279,3 +279,54 @@ func TestContinuationWarnings(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectPathShortLc(t *testing.T) {
+	path := make(fs.Path, 128)
+	for i := range path {
+		path[i] = fs.FID(i + 1)
+	}
+	if _, err := SelectPath(path); !errors.Is(err, ErrLength) {
+		t.Fatal(err)
+	}
+	path[0] = fs.MF
+	if c, err := SelectPath(path); err != nil || c.Case() != Case4S || len(c.Data) != 254 {
+		t.Fatal(c, err)
+	}
+}
+
+// Exercise both framing directions independently of the decoders' acceptance
+// filters, including the zero length sentinels in ISO/IEC 7816-4:2020 §5.2.
+func FuzzAPDUExchange(f *testing.F) {
+	for _, n := range []int{0, 1, 255, 256, 257, MaxLc, MaxLc + 1} {
+		f.Add(make([]byte, n), n+1, false, uint16(0x9100))
+	}
+	f.Add([]byte{1, 2}, 0, true, uint16(0x6100))
+	f.Fuzz(func(t *testing.T, data []byte, le int, extended bool, sw uint16) {
+		c := Command{CLA: 0x4f, INS: 0xA4, Data: data, Le: le, Extended: extended}
+		b, err := c.MarshalBinary()
+		valid := len(data) <= MaxLc && le >= 0 && le <= MaxLe && (!extended || len(data) != 0 || le != 0)
+		if (err == nil) != valid {
+			t.Fatalf("Lc=%d Le=%d extended=%v: %v", len(data), le, extended, err)
+		}
+		if valid {
+			got, err := ParseCommand(b)
+			clear(b)
+			if err != nil || got.CLA != c.CLA || got.INS != c.INS || got.Le != le || got.Extended != (extended || le > 256 || len(data) > 255) || !bytes.Equal(got.Data, data) {
+				t.Fatal("command framing or ownership", err)
+			}
+		}
+		if len(data) > MaxLe {
+			return
+		}
+		r := Response{Data: data, SW: StatusWord(sw)}
+		wire, err := r.MarshalBinary()
+		if err != nil || len(wire) != len(data)+2 || wire[len(data)] != byte(sw>>8) || wire[len(data)+1] != byte(sw) {
+			t.Fatal("response framing", err)
+		}
+		got, err := ParseResponse(wire)
+		clear(wire)
+		if err != nil || got.SW != r.SW || !bytes.Equal(got.Data, data) {
+			t.Fatal("response ownership", err)
+		}
+	})
+}

@@ -84,7 +84,7 @@ func (s *Session) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, 
 		return apdu.Response{}, err
 	}
 	defer s.release()
-	return s.transmit(ctx, c)
+	return s.transmit(ctx, c, nil)
 }
 
 // Reserve holds the session gate across all channels for the duration of fn.
@@ -93,17 +93,27 @@ func (s *Session) Reserve(ctx context.Context, fn func(Transmitter) error) error
 		return err
 	}
 	defer s.release()
-	return Exclusive(s.transmit, fn)
+	return s.reserve(ctx, s.transmit, fn)
 }
 
-func (s *Session) transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+// Keep the physical link reserved as well as the session. A modem may
+// have clients outside this session (TS 102 221 V18.4.0 §12.1.1.1).
+func (s *Session) reserve(ctx context.Context, send func(context.Context, apdu.Command, Transmitter) (apdu.Response, error), fn func(Transmitter) error) error {
+	return Reserve(ctx, s.link, func(link Transmitter) error {
+		return Exclusive(func(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+			return send(ctx, c, link)
+		}, fn)
+	})
+}
+
+func (s *Session) transmit(ctx context.Context, c apdu.Command, held Transmitter) (apdu.Response, error) {
 	if n := apdu.Channel(c.CLA); n != 0 && s.channels[n] != nil {
 		return apdu.Response{}, apdu.ErrChannel
 	}
 	if c.INS == apdu.INSManageChannel && c.P1 == 128 && int(c.P2) < len(s.channels) && s.channels[c.P2] != nil {
 		return apdu.Response{}, apdu.ErrChannel
 	}
-	return s.exchange(ctx, c)
+	return s.exchangeOn(ctx, c, held)
 }
 
 // Only plain read operations with no command data are candidates.
@@ -140,27 +150,49 @@ func retryable(c apdu.Command) bool {
 	return err == nil && c.CLA == expected
 }
 
-func (s *Session) send(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+func send(ctx context.Context, link Transmitter, c apdu.Command) (apdu.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return apdu.Response{}, err
 	}
-	return s.link.Transmit(ctx, c)
+	return link.Transmit(ctx, c)
 }
 
 func (s *Session) exchange(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+	return s.exchangeOn(ctx, c, nil)
+}
+
+// A non-nil held link is already inside Reserve. Otherwise acquire the
+// physical gate before the first APDU if follow-ups are possible.
+func (s *Session) exchangeOn(ctx context.Context, c apdu.Command, held Transmitter) (apdu.Response, error) {
 	if c.Case() == "" {
 		return apdu.Response{}, apdu.ErrLength
 	}
 	if err := ctx.Err(); err != nil {
 		return apdu.Response{}, err
 	}
-	return s.dispatch(ctx, c)
+	if held != nil {
+		return s.dispatch(ctx, held, c)
+	}
+	if link, ok := s.link.(Reserver); ok && (s.opts.AutoGetResponse || s.opts.RetryReadOnly && retryable(c)) {
+		return s.reservedExchange(ctx, link, c)
+	}
+	return s.dispatch(ctx, s.link, c)
+}
+
+func (s *Session) reservedExchange(ctx context.Context, link Reserver, c apdu.Command) (apdu.Response, error) {
+	var r apdu.Response
+	err := link.Reserve(ctx, func(tx Transmitter) error {
+		var err error
+		r, err = s.dispatch(ctx, tx, c)
+		return err
+	})
+	return r, err
 }
 
 // dispatch invokes the transport unconditionally for the first command.
 // Its caller has checked the command and context under the session gate.
-func (s *Session) dispatch(ctx context.Context, c apdu.Command) (apdu.Response, error) {
-	r, err := s.link.Transmit(ctx, c)
+func (s *Session) dispatch(ctx context.Context, link Transmitter, c apdu.Command) (apdu.Response, error) {
+	r, err := link.Transmit(ctx, c)
 	if err != nil {
 		return apdu.Response{}, err
 	}
@@ -173,13 +205,18 @@ func (s *Session) dispatch(ctx context.Context, c apdu.Command) (apdu.Response, 
 	for follow := 0; ; follow++ {
 		if s.opts.RetryReadOnly && r.SW.SW1() == 0x6C && len(r.Data) == 0 && retryable(c) && c.Le != r.SW.Length() {
 			c.Le = r.SW.Length()
-			r, err = s.send(ctx, c)
+			r, err = send(ctx, link, c)
 			if err != nil {
 				return out, err
 			}
 		}
 		if len(r.Data) > s.opts.MaxResponseBytes-len(out.Data) {
 			return out, ErrLimit
+		}
+		// Copy before the next transmit can reuse the link's receive buffer.
+		// Include the first announced fragment in the initial allocation.
+		if out.Data == nil && auto && r.SW.SW1() == 0x61 && len(r.Data) > 0 && follow < s.opts.MaxGetResponse {
+			out.Data = make([]byte, 0, min(s.opts.MaxResponseBytes, len(r.Data)+r.SW.Length()))
 		}
 		out.Data = append(out.Data, r.Data...)
 		out.SW = r.SW
@@ -197,7 +234,7 @@ func (s *Session) dispatch(ctx context.Context, c apdu.Command) (apdu.Response, 
 		if err != nil {
 			return out, err
 		}
-		r, err = s.send(ctx, c)
+		r, err = send(ctx, link, c)
 		if err != nil {
 			return out, err
 		}
@@ -235,7 +272,7 @@ func (ch *Channel) Transmit(ctx context.Context, c apdu.Command) (apdu.Response,
 		return apdu.Response{}, err
 	}
 	defer ch.session.release()
-	return ch.transmit(ctx, c)
+	return ch.transmit(ctx, c, nil)
 }
 
 // Reserve holds the session gate and scopes fn's commands to this lease.
@@ -244,10 +281,10 @@ func (ch *Channel) Reserve(ctx context.Context, fn func(Transmitter) error) erro
 		return err
 	}
 	defer ch.session.release()
-	return Exclusive(ch.transmit, fn)
+	return ch.session.reserve(ctx, ch.transmit, fn)
 }
 
-func (ch *Channel) transmit(ctx context.Context, c apdu.Command) (apdu.Response, error) {
+func (ch *Channel) transmit(ctx context.Context, c apdu.Command, held Transmitter) (apdu.Response, error) {
 	if n := apdu.Channel(c.CLA); n != 0 && n != ch.number || c.INS == apdu.INSManageChannel {
 		return apdu.Response{}, apdu.ErrChannel
 	}
@@ -255,7 +292,7 @@ func (ch *Channel) transmit(ctx context.Context, c apdu.Command) (apdu.Response,
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	return ch.session.exchange(ctx, scoped)
+	return ch.session.exchangeOn(ctx, scoped, held)
 }
 
 // OpenChannel uses card-assigned MANAGE CHANNEL (§11.1.17).
@@ -281,7 +318,7 @@ func (s *Session) OpenChannel(ctx context.Context) (*Channel, error) {
 		n := int(r.Data[0])
 		s.channels[n] = nil
 		if closeCmd, e := apdu.CloseChannel(n); e == nil {
-			_, _ = s.send(ctx, closeCmd)
+			_, _ = send(ctx, s.link, closeCmd)
 		}
 		return nil, fmt.Errorf("%w: duplicate channel assignment", ErrResponse)
 	}
@@ -306,7 +343,13 @@ func (ch *Channel) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r, err := s.dispatch(ctx, c)
+	// A cancelled wait for the physical link has not sent CLOSE yet.
+	return Reserve(ctx, s.link, func(tx Transmitter) error { return ch.closeOn(ctx, tx, c) })
+}
+
+func (ch *Channel) closeOn(ctx context.Context, link Transmitter, c apdu.Command) error {
+	s := ch.session
+	r, err := s.dispatch(ctx, link, c)
 	if err != nil {
 		// The close may have reached the card. Do not send further
 		// commands to a potentially reassigned channel.

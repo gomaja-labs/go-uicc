@@ -332,3 +332,133 @@ func TestProprietaryFileTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestFCPBounds(t *testing.T) {
+	// TS 102 221 V18.4.0 §11.1.1.3.0 permits one or two length octets.
+	for _, n := range []int{127, 128, 255, 256} {
+		v, err := Parse(testutil.Hex(vectors[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		valueLen := n - 23 - 2
+		if valueLen >= 128 {
+			valueLen--
+		}
+		v.Extra = []bertlv.TLV{{Tag: 0xC0, Value: make([]byte, valueLen)}}
+		obj, err := bertlv.ParseOne(testutil.Hex(vectors[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		obj.Children = append(obj.Children, v.Extra...)
+		raw, err := obj.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, parseErr := Parse(raw)
+		out, marshalErr := v.MarshalBinary()
+		if n > 255 {
+			if parseErr == nil || marshalErr == nil {
+				t.Errorf("accepted %d value bytes: %v, %v", n, parseErr, marshalErr)
+			}
+		} else if parseErr != nil || marshalErr != nil || !bytes.Equal(out, raw) {
+			t.Errorf("length %d: %v, %v", n, parseErr, marshalErr)
+		}
+	}
+}
+
+func TestFCPObjectScope(t *testing.T) {
+	for _, tc := range []struct {
+		template, objects string
+		valid             bool
+	}{
+		{vectors[0], "810301010A", false},
+		{masterFCP, "82010A", false},
+		{vectors[3], "810301010A810302010A82010A", true},
+		{vectors[3], "810301010A82010A810302010A", false},
+		{vectors[3], "81020101", false},
+		{vectors[3], "82020A0A", false},
+		{vectors[3], "880100", false},
+		{vectors[0], "890101", false},
+		{vectors[0], "8A0101", false},
+		{vectors[3], "8B0101", false},
+		{masterFCP, "8801008901018A01008B0101", true},
+		{masterFCP, "890100", false},
+		{masterFCP, "C00101C10102C00103", false},
+		{masterFCP, "C00101C00103C10102", true},
+	} {
+		v, err := Parse(testutil.Hex(tc.template))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields, err := bertlv.Parse(testutil.Hex(tc.objects))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Proprietary = append(v.Proprietary, fields...)
+		_, err = v.MarshalBinary()
+		if (err == nil) != tc.valid {
+			t.Errorf("A5 %s on %04X: %v", tc.objects, uint16(v.FID), err)
+		}
+	}
+}
+
+func TestFCPReferences(t *testing.T) {
+	for _, wire := range []string{"900180830100", "900180830101830101"} {
+		if _, err := (Template{PINStatus: testutil.Hex(wire)}).PINs(); err == nil {
+			t.Errorf("invalid C6 %s", wire)
+		}
+	}
+	for _, wire := range []string{"3F0001", "7FFF01", "3F000001"} {
+		v := Template{SecurityAttributes: bertlv.TLV{Tag: 0x8B, Value: testutil.Hex(wire)}}
+		if _, err := v.ARR(); err == nil {
+			t.Errorf("directory as EF_ARR: %s", wire)
+		}
+	}
+}
+
+// Mutate the extension inside a complete template so validation reaches
+// nested objects even when a random outer tag or length would be rejected.
+func FuzzFCPExtension(f *testing.F) {
+	f.Add(testutil.Hex("E1038101FF"))
+	f.Add(testutil.Hex("9F2001019F200102"))
+	f.Add(testutil.Hex("E1800000"))
+	f.Fuzz(func(t *testing.T, extension []byte) {
+		if len(extension) > 232 {
+			return
+		}
+		base := testutil.Hex(vectors[0])
+		n := len(base) - 2 + len(extension)
+		b := []byte{0x62}
+		if n >= 128 {
+			b = append(b, 0x81)
+		}
+		b = append(b, byte(n))
+		b = append(b, base[2:]...)
+		b = append(b, extension...)
+		v, err := Parse(b)
+		if err != nil {
+			return
+		}
+		want := bytes.Clone(b)
+		clear(b)
+		testutil.Wire(t, v, want)
+		for _, cut := range []int{1, len(want) - 1} {
+			if _, err := Parse(want[:cut]); err == nil {
+				t.Fatal("truncated FCP")
+			}
+		}
+	})
+}
+
+func TestFCPSizeWidth(t *testing.T) {
+	for _, wire := range []string{"621A 82024121 83022FE2 8A0105 8B032F0601 8005000000000A 880110",
+		"621E 82024121 83022FE2 8A0105 8B032F0601 8002000A 8105000000000B 880110"} {
+		v, err := Parse(testutil.Hex(wire))
+		if err != nil || v.FileSize != 10 || v.TotalFileSize != nil && *v.TotalFileSize != 11 {
+			t.Fatal(v, err)
+		}
+	}
+	if _, err := Parse(testutil.Hex("621A 82024121 83022FE2 8A0105 8B032F0601 8005010000000A 880110")); !errors.Is(err, fs.ErrSize) {
+		t.Fatal(err)
+	}
+}

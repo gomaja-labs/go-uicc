@@ -126,21 +126,20 @@ func (s *Card) Transmit(ctx context.Context, c apdu.Command) (apdu.Response, err
 	if len(r.Data) > apdu.MaxLe {
 		return apdu.Response{}, apdu.ErrLength
 	}
+	// Snapshot handler and file data once. GET RESPONSE (§12.1.1)
+	// consumes disjoint parts of that private snapshot. Limit capacity
+	// so a caller cannot reslice or append into a later response.
+	if !continuing {
+		r.Data = bytes.Clone(r.Data)
+	}
 	if len(r.Data) > c.Le && r.SW.Success() {
-		// Own a handler's data once. GET RESPONSE (§12.1.1) already
-		// reads from that private buffer, so just advance the slice.
-		rest := r.Data[c.Le:]
-		if !continuing {
-			rest = bytes.Clone(rest)
-		}
-		s.pending = continuation{number, rest, r.SW}
-		r.Data = r.Data[:c.Le]
+		s.pending = continuation{number, r.Data[c.Le:], r.SW}
+		r.Data = r.Data[:c.Le:c.Le]
 		r.SW = lengthSW(0x6100, len(s.pending.data))
 	}
 	if r.SW == apdu.SWSuccess {
 		r.SW = s.toolkit.indication()
 	}
-	r.Data = bytes.Clone(r.Data)
 	return r, nil
 }
 
